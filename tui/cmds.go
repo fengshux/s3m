@@ -238,14 +238,17 @@ func deleteCmd(deleter *operations.Deleter, bucket, key string) tea.Cmd {
 func deleteDirCmd(deleter *operations.Deleter, bucket, prefix string) tea.Cmd {
 	object := bucket + "/" + prefix
 	return func() tea.Msg {
-		count, errs := deleter.DeleteDirectoryObjects(context.Background(), bucket, prefix, 0)
+		res, err := deleter.DeleteDirectoryObjects(context.Background(), bucket, prefix, 0)
+		if err != nil {
+			return operationCompleteMsg{op: "del-dir", object: object, refresh: true, err: err}
+		}
 		var rerr error
-		if len(errs) > 0 {
-			rerr = fmt.Errorf("%d 个对象删除失败: %s", len(errs), errs[0].Error)
+		if res.Failed > 0 {
+			rerr = fmt.Errorf("%d 个对象删除失败: %s", res.Failed, res.Errors[0].Err)
 		}
 		return operationCompleteMsg{
 			op: "del-dir", object: object,
-			details: fmt.Sprintf("已删除 %d 个对象", count),
+			details: fmt.Sprintf("已删除 %d 个对象", res.Success),
 			refresh: true, err: rerr,
 		}
 	}
@@ -260,9 +263,10 @@ func deleteBatchCmd(deleter *operations.Deleter, bucket string, targets []entry)
 		for _, t := range targets {
 			var err error
 			if t.isDir {
-				_, errs := deleter.DeleteDirectoryObjects(context.Background(), bucket, t.key, 0)
-				if len(errs) > 0 {
-					err = fmt.Errorf("%s: %s", errs[0].Key, errs[0].Error)
+				var res *operations.BatchDeleteResult
+				res, err = deleter.DeleteDirectoryObjects(context.Background(), bucket, t.key, 0)
+				if err == nil && res.Failed > 0 {
+					err = fmt.Errorf("%s: %s", res.Errors[0].Key, res.Errors[0].Err)
 				}
 			} else {
 				err = deleter.DeleteObject(context.Background(), bucket, t.key)

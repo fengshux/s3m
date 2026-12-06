@@ -3,6 +3,8 @@ package operations
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -84,23 +86,35 @@ func (l *Lister) ListObjectsStream(ctx context.Context, bucketName, prefix strin
 
 		objectCh := l.client.ListObjects(ctx, bucketName, opts)
 
-		for object := range objectCh {
-			if object.Err != nil {
-				resultCh <- ObjectResult{
-					Err: fmt.Errorf("列出对象失败: %w", object.Err),
-				}
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
+			case object, ok := <-objectCh:
+				if !ok {
+					return
+				}
+				if object.Err != nil {
+					select {
+					case resultCh <- ObjectResult{Err: fmt.Errorf("列出对象失败: %w", object.Err)}:
+					case <-ctx.Done():
+					}
+					return
+				}
 
-			resultCh <- ObjectResult{
-				Object: ObjectInfo{
+				result := ObjectResult{Object: ObjectInfo{
 					Key:          object.Key,
 					Size:         object.Size,
 					LastModified: object.LastModified,
 					ETag:         object.ETag,
 					ContentType:  object.ContentType,
 					IsDir:        strings.HasSuffix(object.Key, "/") && object.Size == 0,
-				},
+				}}
+				select {
+				case resultCh <- result:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -108,15 +122,41 @@ func (l *Lister) ListObjectsStream(ctx context.Context, bucketName, prefix strin
 	return resultCh
 }
 
+// receiveObjectResult 让批量任务在列举阻塞时也能响应取消。
+func receiveObjectResult(ctx context.Context, objectCh <-chan ObjectResult) (ObjectResult, bool) {
+	if ctx.Err() != nil {
+		return ObjectResult{}, false
+	}
+	select {
+	case <-ctx.Done():
+		return ObjectResult{}, false
+	case result, ok := <-objectCh:
+		// 取消与结果同时就绪时优先停止，避免顺序批量路径多执行一项。
+		if ctx.Err() != nil {
+			return ObjectResult{}, false
+		}
+		return result, ok
+	}
+}
+
 // List 列出存储桶中的对象（CLI 直接输出）
-func (l *Lister) List(ctx context.Context, bucketName, prefix string, recursive bool) {
+func (l *Lister) List(ctx context.Context, bucketName, prefix string, recursive, nameOnly bool) error {
 	result, err := l.ListObjects(ctx, bucketName, prefix, recursive)
 	if err != nil {
-		fmt.Printf("列出对象时出错: %v\n", err)
-		return
+		return err
 	}
-	for _, obj := range result.Objects {
-		fmt.Printf("对象: %s/%s\n  大小: %.2f MB\n  最后修改: %s\n  ETag: %s\n",
+	writeListOutput(os.Stdout, bucketName, result.Objects, nameOnly)
+	return nil
+}
+
+// writeListOutput 按详细或纯路径格式输出对象列表。
+func writeListOutput(w io.Writer, bucketName string, objects []ObjectInfo, nameOnly bool) {
+	for _, obj := range objects {
+		if nameOnly {
+			fmt.Fprintf(w, "%s/%s\n", bucketName, obj.Key)
+			continue
+		}
+		fmt.Fprintf(w, "对象: %s/%s\n  大小: %.2f MB\n  最后修改: %s\n  ETag: %s\n",
 			bucketName,
 			obj.Key,
 			float64(obj.Size)/1024/1024,

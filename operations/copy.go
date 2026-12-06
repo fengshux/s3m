@@ -3,11 +3,11 @@ package operations
 import (
 	"context"
 	"fmt"
-	"log"
 	"math"
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 )
@@ -50,14 +50,15 @@ func (c *Copier) CopyObject(ctx context.Context, srcBucket, srcObject, destBucke
 }
 
 // Copy 复制对象到目标位置（CLI 直接输出）
-func (c *Copier) Copy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) {
+func (c *Copier) Copy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
 	result, err := c.CopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	fmt.Printf("复制成功: %s/%s -> %s/%s (ETag: %s)\n",
 		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.ETag)
+	return nil
 }
 
 // objectCopyFn 单个对象的复制实现，由 copyTree 调用。
@@ -71,23 +72,19 @@ func copyTree(ctx context.Context, srcLister *Lister,
 	srcBucket, srcPrefix, destBucket, destPrefix string,
 	concurrent int, desc string, copyFn objectCopyFn) *BatchCopyResult {
 
-	// 确保 srcPrefix 以 / 结尾表示目录
 	if srcPrefix != "" && !strings.HasSuffix(srcPrefix, "/") {
-		srcPrefix = srcPrefix + "/"
+		srcPrefix += "/"
 	}
-
 	objectCh := srcLister.ListObjectsStream(ctx, srcBucket, srcPrefix, true)
-
 	batchResult := &BatchCopyResult{
 		SrcBucket:  srcBucket,
 		DestBucket: destBucket,
 		SrcPrefix:  srcPrefix,
 		DestPrefix: destPrefix,
 	}
+	bar := NewProgressBar(0, desc)
+	defer bar.Done()
 
-	bar := NewProgressBar(0, desc) // 初始总数为 0，流式增加
-
-	// destKeyFor 计算目标对象名，返回 false 表示该对象应跳过
 	destKeyFor := func(srcKey string) (string, bool) {
 		relPath := strings.TrimPrefix(srcKey, srcPrefix)
 		if relPath == srcKey {
@@ -100,88 +97,78 @@ func copyTree(ctx context.Context, srcLister *Lister,
 	}
 
 	if concurrent > 0 {
-		// 并发复制
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		sem := make(chan struct{}, concurrent)
 
-		for result := range objectCh {
+		for {
+			result, ok := receiveObjectResult(ctx, objectCh)
+			if !ok {
+				break
+			}
 			if result.Err != nil {
 				mu.Lock()
 				batchResult.Failed++
-				batchResult.Errors = append(batchResult.Errors, CopyError{
-					SrcKey: srcPrefix,
-					Error:  result.Err.Error(),
-				})
+				batchResult.Errors = append(batchResult.Errors, CopyError{SrcKey: srcPrefix, Err: result.Err})
 				mu.Unlock()
 				continue
 			}
 			if result.Object.IsDir {
 				continue
 			}
-
 			destObject, ok := destKeyFor(result.Object.Key)
 			if !ok {
 				continue
 			}
+			if !acquireBatchSlot(ctx, sem) {
+				break
+			}
 
-			bar.AddTotal(1) // 动态增加总数
-
+			bar.AddTotal(1)
 			wg.Add(1)
 			go func(srcKey, dstKey string) {
 				defer wg.Done()
-				sem <- struct{}{}
 				defer func() { <-sem }()
-
 				copyResult, err := copyFn(ctx, srcKey, dstKey)
 
 				mu.Lock()
+				defer mu.Unlock()
 				if err != nil {
 					batchResult.Failed++
-					batchResult.Errors = append(batchResult.Errors, CopyError{
-						SrcKey: srcKey,
-						DstKey: dstKey,
-						Error:  err.Error(),
-					})
+					batchResult.Errors = append(batchResult.Errors, CopyError{SrcKey: srcKey, DstKey: dstKey, Err: err})
 				} else {
 					batchResult.Success++
 					batchResult.Results = append(batchResult.Results, *copyResult)
 				}
 				bar.Increment()
-				mu.Unlock()
 			}(result.Object.Key, destObject)
 		}
-
 		wg.Wait()
 	} else {
-		// 顺序复制
-		for result := range objectCh {
+		for {
+			result, ok := receiveObjectResult(ctx, objectCh)
+			if !ok {
+				break
+			}
 			if result.Err != nil {
 				batchResult.Failed++
-				batchResult.Errors = append(batchResult.Errors, CopyError{
-					SrcKey: srcPrefix,
-					Error:  result.Err.Error(),
-				})
+				batchResult.Errors = append(batchResult.Errors, CopyError{SrcKey: srcPrefix, Err: result.Err})
 				continue
 			}
 			if result.Object.IsDir {
 				continue
 			}
-
 			destObject, ok := destKeyFor(result.Object.Key)
 			if !ok {
 				continue
 			}
 
 			bar.AddTotal(1)
-
 			copyResult, err := copyFn(ctx, result.Object.Key, destObject)
 			if err != nil {
 				batchResult.Failed++
 				batchResult.Errors = append(batchResult.Errors, CopyError{
-					SrcKey: result.Object.Key,
-					DstKey: destObject,
-					Error:  err.Error(),
+					SrcKey: result.Object.Key, DstKey: destObject, Err: err,
 				})
 			} else {
 				batchResult.Success++
@@ -191,7 +178,6 @@ func copyTree(ctx context.Context, srcLister *Lister,
 		}
 	}
 
-	bar.Done()
 	return batchResult
 }
 
@@ -206,7 +192,7 @@ func printBatchCopyResult(result *BatchCopyResult, header string, concurrent int
 	if len(result.Errors) > 0 {
 		fmt.Println("\n失败的对象:")
 		for _, e := range result.Errors {
-			fmt.Printf("  %s -> %s: %s\n", e.SrcKey, e.DstKey, e.Error)
+			fmt.Printf("  %s -> %s: %s\n", e.SrcKey, e.DstKey, redactError(e.Err))
 		}
 	}
 }
@@ -224,14 +210,19 @@ func (c *Copier) CopyDirectory(ctx context.Context, srcBucket, srcPrefix, destBu
 
 // CopyDir 递归复制整个目录（CLI 直接输出）
 // concurrent 参数指定并发数，为 0 时逐个复制
-func (c *Copier) CopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) {
+func (c *Copier) CopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
 	result, err := c.CopyDirectory(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent)
-	if err != nil {
-		log.Fatalf("%v", err)
+	if err != nil || result == nil {
+		return result, err
 	}
 
-	header := fmt.Sprintf("目录复制完成: %s/%s -> %s/%s", srcBucket, srcPrefix, destBucket, destPrefix)
+	status := "目录复制完成"
+	if ctx.Err() != nil {
+		status = "目录复制已中断"
+	}
+	header := fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcPrefix, destBucket, destPrefix)
 	printBatchCopyResult(result, header, concurrent)
+	return result, nil
 }
 
 // ==================== 分片复制（大文件） ====================
@@ -264,7 +255,9 @@ func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, 
 	var completed bool
 	defer func() {
 		if !completed {
-			_ = c.core.AbortMultipartUpload(ctx, destBucket, destObject, uploadID)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_ = c.core.AbortMultipartUpload(cleanupCtx, destBucket, destObject, uploadID)
 		}
 	}()
 
@@ -314,14 +307,15 @@ func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, 
 }
 
 // MultipartCopy 分片复制大文件（CLI 直接输出）
-func (c *Copier) MultipartCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) {
+func (c *Copier) MultipartCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
 	result, err := c.MultipartCopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	fmt.Printf("分片复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
 		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
+	return nil
 }
 
 // calculatePartSize 计算合适的分片大小
@@ -391,14 +385,15 @@ func (c *CrossCopier) CrossCopyObject(ctx context.Context, srcBucket, srcObject,
 }
 
 // CrossCopy 跨 endpoint 流式复制单个对象（CLI 直接输出）
-func (c *CrossCopier) CrossCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) {
+func (c *CrossCopier) CrossCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
 	result, err := c.CrossCopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	fmt.Printf("跨 context 复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
 		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
+	return nil
 }
 
 // CrossCopyDirectory 跨 endpoint 递归复制整个目录，返回结构化数据。
@@ -413,12 +408,17 @@ func (c *CrossCopier) CrossCopyDirectory(ctx context.Context, srcBucket, srcPref
 }
 
 // CrossCopyDir 跨 endpoint 递归复制整个目录（CLI 直接输出）
-func (c *CrossCopier) CrossCopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) {
+func (c *CrossCopier) CrossCopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
 	result, err := c.CrossCopyDirectory(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent)
-	if err != nil {
-		log.Fatalf("%v", err)
+	if err != nil || result == nil {
+		return result, err
 	}
 
-	header := fmt.Sprintf("跨 context 目录复制完成: %s/%s -> %s/%s", srcBucket, srcPrefix, destBucket, destPrefix)
+	status := "跨 context 目录复制完成"
+	if ctx.Err() != nil {
+		status = "跨 context 目录复制已中断"
+	}
+	header := fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcPrefix, destBucket, destPrefix)
 	printBatchCopyResult(result, header, concurrent)
+	return result, nil
 }

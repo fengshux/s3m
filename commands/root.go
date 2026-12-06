@@ -2,7 +2,6 @@ package commands
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -14,11 +13,10 @@ import (
 )
 
 // parseBucketPath 解析 bucket/path 格式的参数
-// 返回 bucket 和 path（path 可能为空）
 func parseBucketPath(bucketPath string) (bucket, path string, err error) {
 	parts := strings.SplitN(bucketPath, "/", 2)
 	if len(parts) == 0 || parts[0] == "" {
-		return "", "", fmt.Errorf("无效的路径格式: %s，应为 bucket/path 或 bucket", bucketPath)
+		return "", "", NewUsageError(fmt.Errorf("无效的路径格式: %s，应为 bucket/path 或 bucket", bucketPath))
 	}
 	bucket = parts[0]
 	if len(parts) > 1 {
@@ -30,7 +28,7 @@ func parseBucketPath(bucketPath string) (bucket, path string, err error) {
 // requirePath 验证 path 必须非空，用于需要 objectKey 的命令
 func requirePath(path, cmdName string) error {
 	if path == "" {
-		return fmt.Errorf("%s 命令需要指定对象路径，格式: bucket/object", cmdName)
+		return NewUsageError(fmt.Errorf("%s 命令需要指定对象路径，格式: bucket/object", cmdName))
 	}
 	return nil
 }
@@ -51,27 +49,130 @@ type ClientWrapper struct {
 }
 
 // InitClient 由 main 包设置的初始化客户端回调函数
-// 返回 ClientWrapper、实际使用的 context 名称、错误
 var InitClient func(configPath, contextName string, debug bool) (*ClientWrapper, string, error)
 
 // clientForContext 返回指定 context 的 client。
-// name 为空或等于当前已初始化的 context 时，复用已有 client，避免重复建连。
 func clientForContext(name string) (*minio.Client, *minio.Core, error) {
 	if name == "" || name == usedContext {
 		return client, core, nil
 	}
 	wrapper, _, err := InitClient(configPath, name, debug)
 	if err != nil {
-		return nil, nil, fmt.Errorf("初始化 context %q 失败: %w", name, err)
+		return nil, nil, NewConfigError(fmt.Errorf("初始化 context %q 失败: %w", name, err))
 	}
 	return wrapper.Client, wrapper.Core, nil
+}
+
+func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		return NewUsageError(validate(cmd, args))
+	}
+}
+
+func endpointOf(c *minio.Client) string {
+	if c == nil || c.EndpointURL() == nil {
+		return ""
+	}
+	u := c.EndpointURL()
+	if u.Scheme == "" {
+		return u.Host
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+type operationMetadata struct {
+	contextName string
+	client      *minio.Client
+	bucket      string
+	object      string
+	localPath   string
+	detail      string
+}
+
+func currentMetadata(bucket, object, localPath string) operationMetadata {
+	return operationMetadata{
+		contextName: usedContext,
+		client:      client,
+		bucket:      bucket,
+		object:      object,
+		localPath:   localPath,
+	}
+}
+
+func operationError(cmd *cobra.Command, operation string, metadata operationMetadata, err error) error {
+	interrupted := cmd.Context().Err() != nil
+	if interrupted && err == nil {
+		err = cmd.Context().Err()
+	}
+	if err == nil {
+		return nil
+	}
+	operationErr := &OperationError{
+		Operation: operation,
+		Context:   metadata.contextName,
+		Endpoint:  endpointOf(metadata.client),
+		Bucket:    metadata.bucket,
+		Object:    metadata.object,
+		LocalPath: metadata.localPath,
+		Detail:    metadata.detail,
+		Err:       err,
+	}
+	if interrupted {
+		return NewInterruptedError(operationErr)
+	}
+	return operationErr
+}
+
+func batchError(cmd *cobra.Command, operation string, metadata operationMetadata, success, failed int, err error) error {
+	if cmd.Context().Err() != nil {
+		return operationError(cmd, operation, metadata, err)
+	}
+	if err != nil {
+		return operationError(cmd, operation, metadata, err)
+	}
+	if failed == 0 {
+		return nil
+	}
+
+	counts := fmt.Sprintf("成功=%d, 失败=%d", success, failed)
+	if success > 0 {
+		return NewPartialFailureError(&OperationError{
+			Operation: operation,
+			Context:   metadata.contextName,
+			Endpoint:  endpointOf(metadata.client),
+			Bucket:    metadata.bucket,
+			Object:    metadata.object,
+			LocalPath: metadata.localPath,
+			Detail:    metadata.detail,
+			Err:       fmt.Errorf("批量任务部分失败 (%s)", counts),
+		})
+	}
+	return &OperationError{
+		Operation: operation,
+		Context:   metadata.contextName,
+		Endpoint:  endpointOf(metadata.client),
+		Bucket:    metadata.bucket,
+		Object:    metadata.object,
+		LocalPath: metadata.localPath,
+		Detail:    metadata.detail,
+		Err:       fmt.Errorf("批量任务全部失败 (%s)", counts),
+	}
+}
+
+func validateConcurrent(concurrent int) error {
+	if concurrent < 0 {
+		return NewUsageError(fmt.Errorf("concurrent 不能小于 0"))
+	}
+	return nil
 }
 
 // NewRootCmd 创建根命令
 func NewRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
-		Use:   "s3m",
-		Short: "S3 Mini Client：S3 对象存储协议命令行客户端",
+		Use:           "s3m",
+		Short:         "S3 Mini Client：S3 对象存储协议命令行客户端",
+		SilenceErrors: true,
+		SilenceUsage:  true,
 		Long: `S3M（S3 Mini Client）是 S3 对象存储协议的命令行客户端，支持列出、查询、下载对象等操作
 
 Context 管理:
@@ -79,21 +180,19 @@ Context 管理:
   启动时可通过 --context 指定 context，否则使用 current-context。
   每个 context 的 accesskey/secretkey 加密存储在配置文件中。`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			// context 子命令不创建 client，但需要 --config/--context 参数生效
 			if cmd.Name() == "context" || (cmd.Parent() != nil && cmd.Parent().Name() == "context") {
 				return nil
 			}
 			wrapper, used, err := InitClient(configPath, contextName, debug)
 			if err != nil {
-				return err
+				return NewConfigError(err)
 			}
 			client = wrapper.Client
 			core = wrapper.Core
 			usedContext = used
 			return nil
 		},
-		Run: func(cmd *cobra.Command, args []string) {
-			// 无子命令时进入 TUI 交互模式
+		RunE: func(cmd *cobra.Command, args []string) error {
 			onContextChange := func(name string) (*minio.Client, *minio.Core, error) {
 				wrapper, used, err := InitClient(configPath, name, debug)
 				if err != nil {
@@ -105,35 +204,29 @@ Context 管理:
 			tui.PersistCurrentContext = CtxOps.SetCurrentFn
 			readOnly := CtxOps.ReadOnlyFn != nil && CtxOps.ReadOnlyFn()
 			if err := tui.Run(client, usedContext, onContextChange, readOnly); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return &OperationError{Operation: "运行 TUI", Err: err}
 			}
+			return nil
 		},
 	}
+	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return NewUsageError(err)
+	})
 
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "配置文件路径（默认: ./s3m.conf, ~/.config/s3m/s3m.conf, /etc/s3m/s3m.conf）")
 	rootCmd.PersistentFlags().StringVar(&contextName, "context", "", "指定 context 名称（默认: current-context）")
 	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "启用 HTTP 请求调试输出")
-
-	// 添加子命令
 	rootCmd.AddCommand(
-		NewContextCmd(),
-		NewPutCmd(),
-		NewListCmd(),
-		NewStatCmd(),
-		NewGetCmd(),
-		NewCatCmd(),
-		NewSignCmd(),
-		NewCopyCmd(),
-		NewDeleteCmd(),
+		NewContextCmd(), NewPutCmd(), NewListCmd(), NewStatCmd(), NewGetCmd(),
+		NewCatCmd(), NewSignCmd(), NewCopyCmd(), NewDeleteCmd(),
 	)
-
 	return rootCmd
 }
 
 // NewListCmd 创建 list 子命令
 func NewListCmd() *cobra.Command {
 	var recursive bool
+	var nameOnly bool
 	cmd := &cobra.Command{
 		Use:     "list bucket/prefix",
 		Aliases: []string{"ls"},
@@ -144,22 +237,24 @@ func NewListCmd() *cobra.Command {
   bucket/prefix  存储桶名称和可选的对象前缀（bucket/ 或 bucket/path/）
 
 示例:
-  s3m list my-bucket/                # 列出根级对象
-  s3m list my-bucket/photos/         # 列出 photos/ 前缀下的对象
-  s3m list my-bucket/ -r             # 递归列出所有对象
-  s3m list my-bucket/photos/ -r      # 递归列出 photos/ 下所有对象`,
-		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+  s3m list my-bucket/                         # 列出根级对象
+  s3m list my-bucket/photos/                  # 列出 photos/ 前缀下的对象
+  s3m list my-bucket/ -r                      # 递归列出所有对象
+  s3m list my-bucket/photos/ -r               # 递归列出 photos/ 下所有对象
+  s3m list my-bucket/photos/ -r --name-only   # 只输出完整对象路径`,
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, prefix, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-			lister := operations.NewLister(client)
-			lister.List(cmd.Context(), bucket, prefix, recursive)
+			metadata := currentMetadata(bucket, prefix, "")
+			err = operations.NewLister(client).List(cmd.Context(), bucket, prefix, recursive, nameOnly)
+			return operationError(cmd, "列出对象", metadata, err)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归列出对象")
+	cmd.Flags().BoolVar(&nameOnly, "name-only", false, "只输出对象路径")
 	return cmd
 }
 
@@ -183,19 +278,18 @@ func NewStatCmd() *cobra.Command {
   ETag: <etag>
   最后修改时间: <timestamp>
   Content-Type: <type>`,
-		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, objectName, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(objectName, "stat"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-			stater := operations.NewStater(client)
-			stater.Stat(cmd.Context(), bucket, objectName)
+			metadata := currentMetadata(bucket, objectName, "")
+			err = operations.NewStater(client).Stat(cmd.Context(), bucket, objectName)
+			return operationError(cmd, "查询对象状态", metadata, err)
 		},
 	}
 }
@@ -225,39 +319,41 @@ func NewGetCmd() *cobra.Command {
   # 递归下载目录
   s3m get my-bucket/photos/ ./local-photos/ -r           # 逐个下载
   s3m get my-bucket/docs/ ./docs/ -r -c 5                # 5个并发下载`,
-		Args: cobra.MaximumNArgs(2),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.RangeArgs(1, 2)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, objectName, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(objectName, "get"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-
+			if err := validateConcurrent(concurrent); err != nil {
+				return err
+			}
 			localPath := ""
 			if len(args) > 1 {
 				localPath = args[1]
 			}
-
+			metadata := currentMetadata(bucket, objectName, localPath)
 			getter := operations.NewGetter(client)
-
 			if recursive {
-				// 递归下载目录
 				if localPath == "" {
 					localPath = "."
+					metadata.localPath = localPath
 				}
-				getter.GetDir(cmd.Context(), bucket, objectName, localPath, concurrent)
-			} else {
-				// 下载单个对象
-				getter.Get(cmd.Context(), bucket, objectName, localPath)
+				result, err := getter.GetDir(cmd.Context(), bucket, objectName, localPath, concurrent)
+				if result == nil {
+					return operationError(cmd, "递归下载", metadata, err)
+				}
+				return batchError(cmd, "递归下载", metadata, result.Success, result.Failed, err)
 			}
+			err = getter.Get(cmd.Context(), bucket, objectName, localPath)
+			return operationError(cmd, "下载对象", metadata, err)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归下载整个目录")
-	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发下载数量（仅与 -r 一起使用）")
+	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发下载数量（仅与 -r 一起使用，默认 0 表示逐个下载）")
 	return cmd
 }
 
@@ -274,19 +370,18 @@ func NewCatCmd() *cobra.Command {
 示例:
   s3m cat my-bucket/file.txt
   s3m cat my-bucket/logs/app.log`,
-		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, objectName, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(objectName, "cat"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-			catter := operations.NewCatter(client)
-			catter.Cat(cmd.Context(), bucket, objectName)
+			metadata := currentMetadata(bucket, objectName, "")
+			err = operations.NewCatter(client).Cat(cmd.Context(), bucket, objectName)
+			return operationError(cmd, "输出对象内容", metadata, err)
 		},
 	}
 }
@@ -303,7 +398,7 @@ func NewPutCmd() *cobra.Command {
 
 参数:
   local-path     本地文件路径或目录路径（与 -r 一起使用时为目录）
-  bucket/object  存储桶名称和对象存储路径（或目录前缀，与 -r 一起使用）
+  bucket/object  对象存储路径（或目录前缀，与 -r 一起使用）
 
 选项:
   -t, --type       Content-Type（默认: 自动检测，仅单文件上传时有效）
@@ -314,32 +409,37 @@ func NewPutCmd() *cobra.Command {
   s3m put ./local.txt my-bucket/file.txt
   s3m put ./photo.jpg my-bucket/photos/image.jpg
   s3m put ./data.json my-bucket/data.json -t application/json
-  s3m put ./local-photos/ my-bucket/photos/ -r           # 递归上传目录
+  s3m put ./local-photos/ my-bucket/photos/ -r           # 逐个上传目录
   s3m put ./docs/ my-bucket/docs/ -r -c 5                # 5个并发上传`,
-		Args: cobra.ExactArgs(2),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(2)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			localPath := args[0]
 			bucket, objectName, err := parseBucketPath(args[1])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(objectName, "put"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
+			if err := validateConcurrent(concurrent); err != nil {
+				return err
+			}
+			metadata := currentMetadata(bucket, objectName, localPath)
 			putter := operations.NewPutter(client)
-
 			if recursive {
-				putter.PutDir(cmd.Context(), bucket, objectName, localPath, concurrent)
-			} else {
-				putter.Put(cmd.Context(), bucket, objectName, localPath, contentType)
+				result, err := putter.PutDir(cmd.Context(), bucket, objectName, localPath, concurrent)
+				if result == nil {
+					return operationError(cmd, "递归上传", metadata, err)
+				}
+				return batchError(cmd, "递归上传", metadata, result.Success, result.Failed, err)
 			}
+			err = putter.Put(cmd.Context(), bucket, objectName, localPath, contentType)
+			return operationError(cmd, "上传对象", metadata, err)
 		},
 	}
 	cmd.Flags().StringVarP(&contentType, "type", "t", "", "Content-Type（默认: 自动检测）")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归上传整个目录")
-	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发上传数量（仅与 -r 一起使用）")
+	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发上传数量（仅与 -r 一起使用，默认 0 表示逐个上传）")
 	return cmd
 }
 
@@ -359,21 +459,20 @@ func NewSignCmd() *cobra.Command {
 
 示例:
   s3m sign my-bucket/file.txt
-  s3m sign my-bucket/photos/image.jpg -e 24h
+  s3m sign my-bucket/photos/2024/image.jpg -e 24h
   s3m sign my-bucket/data.zip -e 1h`,
-		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, objectName, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(objectName, "sign"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-			signer := operations.NewSigner(client)
-			signer.Sign(cmd.Context(), bucket, objectName, expire)
+			metadata := currentMetadata(bucket, objectName, "")
+			err = operations.NewSigner(client).Sign(cmd.Context(), bucket, objectName, expire)
+			return operationError(cmd, "生成签名 URL", metadata, err)
 		},
 	}
 	cmd.Flags().DurationVarP(&expire, "expire", "e", 7*24*time.Hour, "链接有效期（如: 1h, 24h, 168h）")
@@ -409,91 +508,98 @@ func NewCopyCmd() *cobra.Command {
   s3m copy bucket1/large.dat bucket2/large-copy.dat -b        # 大文件分片复制
 
 跨 context 复制（流式中转，数据经过本机）:
-  s3m copy bucket1/file.txt --to-context dev bucket2/file.txt              # 源用当前 context
+  s3m copy bucket1/file.txt --to-context dev bucket2/file.txt
   s3m copy --context prod bucket1/file.txt --to-context dev bucket2/file.txt
-  s3m copy bucket1/photos/ --to-context dev bucket2/photos/ -r -c 5        # 跨服务端递归复制
+  s3m copy bucket1/photos/ --to-context dev bucket2/photos/ -r -c 5
 
 跨 context 限制:
   - 仅保留 Content-Type，不复制自定义元数据、存储类别、标签、ACL
   - 只校验对象大小，不校验 ETag（跨 S3 实现 ETag 算法不可比）
   - 忽略 -b，分片由流式上传自动处理
   - 失败需整个对象重传，不支持续传`,
-		Args: cobra.ExactArgs(2),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(2)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			srcBucket, srcObject, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			destBucket, destObject, err := parseBucketPath(args[1])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(srcObject, "copy (源)"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(destObject, "copy (目标)"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
+			}
+			if err := validateConcurrent(concurrent); err != nil {
+				return err
 			}
 
-			// 源 context：--context 指定，否则使用 current（usedContext）。
 			srcCtx := usedContext
 			if contextName != "" {
 				srcCtx = contextName
 			}
+			metadata := currentMetadata(srcBucket, srcObject, "")
+			metadata.contextName = srcCtx
+			targetCtx := toContext
+			if targetCtx == "" {
+				targetCtx = srcCtx
+			}
+			metadata.detail = fmt.Sprintf("目标: context=%q, bucket=%q, object=%q", targetCtx, destBucket, destObject)
 
-			// 按 context 名判定是否跨端。不比对 endpoint：
-			// 同 endpoint 不同凭据时，服务端复制会用目标凭据去读源 bucket，可能因权限失败。
 			if toContext == "" || toContext == srcCtx {
-				// 未指定 --to-context，或与源 context 同名，走服务端复制。
-				// 注意必须按 srcCtx 取 client，因为它可能不是当前 context。
 				sameClient, sameCore, err := clientForContext(srcCtx)
 				if err != nil {
-					fmt.Println(err)
-					os.Exit(1)
+					return err
 				}
+				metadata.client = sameClient
 				copier := operations.NewCopier(sameClient, sameCore)
-				switch {
-				case recursive:
-					copier.CopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
-				case bigFile:
-					copier.MultipartCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
-				default:
-					copier.Copy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+				if recursive {
+					result, err := copier.CopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
+					if result == nil {
+						return operationError(cmd, "递归复制", metadata, err)
+					}
+					return batchError(cmd, "递归复制", metadata, result.Success, result.Failed, err)
 				}
-				return
+				if bigFile {
+					err = copier.MultipartCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+				} else {
+					err = copier.Copy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+				}
+				return operationError(cmd, "复制对象", metadata, err)
 			}
 
-			// 跨 context：流式中转
 			srcClient, _, err := clientForContext(srcCtx)
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			destClient, _, err := clientForContext(toContext)
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
-
+			metadata.client = srcClient
+			metadata.detail = fmt.Sprintf("目标: context=%q, endpoint=%q, bucket=%q, object=%q", toContext, endpointOf(destClient), destBucket, destObject)
 			if bigFile {
 				fmt.Println("提示: 跨 context 复制忽略 -b，分片由流式上传自动处理")
 			}
 
 			crossCopier := operations.NewCrossCopier(srcClient, destClient)
 			if recursive {
-				crossCopier.CrossCopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
-			} else {
-				crossCopier.CrossCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+				result, err := crossCopier.CrossCopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
+				if result == nil {
+					return operationError(cmd, "跨 context 递归复制", metadata, err)
+				}
+				return batchError(cmd, "跨 context 递归复制", metadata, result.Success, result.Failed, err)
 			}
+			err = crossCopier.CrossCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+			return operationError(cmd, "跨 context 复制", metadata, err)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归复制整个目录")
-	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发复制数量（仅与 -r 一起使用）")
-	cmd.Flags().BoolVarP(&bigFile, "big", "b", false, "大文件分片复制（仅同 context 有效）")
+	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发复制数量（仅与 -r 一起使用，默认 0 表示逐个复制）")
+	cmd.Flags().BoolVarP(&bigFile, "big", "b", false, "大文件分片复制（用于超过 5GB 的文件，仅同 context 有效）")
 	cmd.Flags().StringVar(&toContext, "to-context", "", "目标 context 名称（跨 context 复制时指定，省略时使用源 context）")
 	return cmd
 }
@@ -528,28 +634,33 @@ func NewDeleteCmd() *cobra.Command {
 确认提示:
   执行删除前会提示 "确定要删除 xxx 吗？(y/N)"
   输入 y 或 Y 确认删除，输入其他则取消操作`,
-		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, object, err := parseBucketPath(args[0])
 			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
 			if err := requirePath(object, "delete"); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
+				return err
 			}
+			if err := validateConcurrent(concurrent); err != nil {
+				return err
+			}
+			metadata := currentMetadata(bucket, object, "")
 			deleter := operations.NewDeleter(client)
-
 			if recursive {
-				deleter.DeleteDir(cmd.Context(), bucket, object, force, concurrent)
-			} else {
-				deleter.Delete(cmd.Context(), bucket, object, force)
+				result, err := deleter.DeleteDir(cmd.Context(), bucket, object, force, concurrent)
+				if result == nil {
+					return operationError(cmd, "递归删除", metadata, err)
+				}
+				return batchError(cmd, "递归删除", metadata, result.Success, result.Failed, err)
 			}
+			err = deleter.Delete(cmd.Context(), bucket, object, force)
+			return operationError(cmd, "删除对象", metadata, err)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归删除整个目录")
-	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发删除数量（仅与 -r 一起使用）")
+	cmd.Flags().IntVarP(&concurrent, "concurrent", "c", 0, "并发删除数量（仅与 -r 一起使用，默认 0 表示逐个删除）")
 	cmd.Flags().BoolVar(&force, "force", false, "强制删除，不进行确认提示")
 	return cmd
 }

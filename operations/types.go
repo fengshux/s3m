@@ -80,7 +80,7 @@ type BatchCopyResult struct {
 type CopyError struct {
 	SrcKey string
 	DstKey string
-	Error  string
+	Err    error
 }
 
 // ProgressCallback 进度回调函数
@@ -88,8 +88,17 @@ type ProgressCallback func(doneBytes, totalBytes int64)
 
 // DeleteError 删除错误
 type DeleteError struct {
-	Key   string
-	Error string
+	Key string
+	Err error
+}
+
+// BatchDeleteResult 批量删除结果
+type BatchDeleteResult struct {
+	Bucket  string
+	Prefix  string
+	Success int
+	Failed  int
+	Errors  []DeleteError
 }
 
 // BatchDownloadResult 批量下载结果
@@ -107,7 +116,7 @@ type BatchDownloadResult struct {
 type DownloadError struct {
 	Key       string
 	LocalPath string
-	Error     string
+	Err       error
 }
 
 // BatchUploadResult 批量上传结果
@@ -125,5 +134,5 @@ type BatchUploadResult struct {
 type UploadError struct {
 	LocalPath string
 	Key       string
-	Error     string
+	Err       error
 }

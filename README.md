@@ -147,7 +147,7 @@ s3m context import /tmp/my-plain.conf
 - 导入文件中的 context 与默认配置同名 → 覆盖默认配置
 - 默认配置独有的 context → 保留
 - `current-context` 以导入文件为准：文件有 `current-context` 则同步为默认配置的；没有（或指向不存在的 context）则用文件中第一个 context
-- 导入文件不存在时返回错误并退出码 1
+- 导入文件不存在时返回错误并退出码 2
 
 导入时如果源文件使用明文 `ctx.<name>.accesskey` / `ctx.<name>.secretkey`，会自动加密为 `ctx.<name>.auth=enc:aes:...` 写入默认配置，**不保留明文**。
 
@@ -263,14 +263,46 @@ s3m context import /tmp/my-plain.conf
 
 ### 命令行模式
 
+#### 错误与退出码
+
+CLI 使用稳定的退出码表达操作结果：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 全部成功，或在执行前输入 `n` 主动取消确认 |
+| `1` | 单对象操作失败、批量任务全部失败，或发生本地 I/O、输出等一般错误 |
+| `2` | 参数、用法或配置错误，例如参数缺失、未知选项、配置不可解析或 context 不存在 |
+| `3` | 批量任务部分失败：至少一项成功且至少一项失败 |
+| `130` | CLI 被 Ctrl+C / SIGINT 中断 |
+
+批量任务的 `1` 与 `3` 不混用：全部失败返回 `1`，只有部分成功、部分失败才返回 `3`。如果批量任务已经产生成功或失败项后被中断，优先返回 `130`。
+
+脚本可以据此区分失败类型：
+
+```bash
+s3m put ./dist bucket/assets/ -r
+status=$?
+case "$status" in
+  0)   echo "全部成功" ;;
+  3)   echo "部分成功，请检查失败清单" ;;
+  130) echo "任务被中断" ;;
+  *)   echo "执行失败，退出码: $status" ;;
+esac
+```
+
+错误统一写入 stderr，并尽量包含 context、endpoint、bucket、对象和本地路径等定位信息；凭据、认证头和签名参数会被脱敏。CLI 收到 Ctrl+C 后停止调度新任务，取消并等待已启动任务，再执行分片上传等资源清理。TUI 活动任务的取消和后台管理不属于当前退出码契约范围。
+
 #### 列出对象
 
 ```bash
-s3m list bucket/prefix              # 列出根级对象
-s3m list bucket/photos/             # 列出指定前缀下的对象
-s3m list bucket/ -r                 # 递归列出所有对象
-s3m list bucket/photos/ -r          # 递归列出指定前缀下所有对象
+s3m list bucket/prefix                    # 列出根级对象
+s3m list bucket/photos/                   # 列出指定前缀下的对象
+s3m list bucket/ -r                       # 递归列出所有对象
+s3m list bucket/photos/ -r                # 递归列出指定前缀下所有对象
+s3m list bucket/photos/ -r --name-only    # 只输出完整对象路径
 ```
+
+使用 `--name-only` 时，每行只输出一个 `<bucket>/<object-key>` 路径，不显示大小、修改时间或 ETag。
 
 #### 查询对象元数据
 

@@ -3,7 +3,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -39,13 +38,14 @@ func (s *Signer) PresignURL(ctx context.Context, bucketName, objectName string, 
 }
 
 // Sign 生成带签名的下载链接（CLI 直接输出）
-func (s *Signer) Sign(ctx context.Context, bucketName, objectName string, expire time.Duration) {
+func (s *Signer) Sign(ctx context.Context, bucketName, objectName string, expire time.Duration) error {
 	result, err := s.PresignURL(ctx, bucketName, objectName, expire)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	fmt.Printf("对象: %s/%s\n", result.Bucket, result.Key)
 	fmt.Printf("有效期: %v\n", expire)
 	fmt.Printf("签名 URL:\n%s\n", result.URL)
+	return nil
 }
