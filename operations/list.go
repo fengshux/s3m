@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -139,29 +138,29 @@ func receiveObjectResult(ctx context.Context, objectCh <-chan ObjectResult) (Obj
 	}
 }
 
-// List 列出存储桶中的对象（CLI 直接输出）
-func (l *Lister) List(ctx context.Context, bucketName, prefix string, recursive, nameOnly bool) error {
-	result, err := l.ListObjects(ctx, bucketName, prefix, recursive)
-	if err != nil {
-		return err
+// WriteListOutput 按详细或纯路径格式输出对象列表。
+func WriteListOutput(w io.Writer, bucketName string, objects []ObjectInfo, nameOnly bool) error {
+	for _, obj := range objects {
+		var err error
+		if nameOnly {
+			_, err = fmt.Fprintf(w, "%s/%s\n", bucketName, obj.Key)
+		} else {
+			_, err = fmt.Fprintf(w, "对象: %s/%s\n  大小: %.2f MB\n  最后修改: %s\n  ETag: %s\n",
+				bucketName,
+				obj.Key,
+				float64(obj.Size)/1024/1024,
+				obj.LastModified.Local().Format("2006-01-02 15:04:05"),
+				obj.ETag,
+			)
+		}
+		if err != nil {
+			return fmt.Errorf("写入对象列表失败: %w", err)
+		}
 	}
-	writeListOutput(os.Stdout, bucketName, result.Objects, nameOnly)
 	return nil
 }
 
-// writeListOutput 按详细或纯路径格式输出对象列表。
+// writeListOutput 保留原有内部测试辅助入口。
 func writeListOutput(w io.Writer, bucketName string, objects []ObjectInfo, nameOnly bool) {
-	for _, obj := range objects {
-		if nameOnly {
-			fmt.Fprintf(w, "%s/%s\n", bucketName, obj.Key)
-			continue
-		}
-		fmt.Fprintf(w, "对象: %s/%s\n  大小: %.2f MB\n  最后修改: %s\n  ETag: %s\n",
-			bucketName,
-			obj.Key,
-			float64(obj.Size)/1024/1024,
-			obj.LastModified.Local().Format("2006-01-02 15:04:05"),
-			obj.ETag,
-		)
-	}
+	_ = WriteListOutput(w, bucketName, objects, nameOnly)
 }

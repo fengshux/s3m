@@ -64,22 +64,13 @@ func (p *Putter) UploadObject(ctx context.Context, bucketName, objectName, local
 	}, nil
 }
 
-// Put 上传本地文件到存储桶（CLI 直接输出）
-func (p *Putter) Put(ctx context.Context, bucketName, objectName, localPath, contentType string) error {
-	result, err := p.UploadObject(ctx, bucketName, objectName, localPath, contentType, nil)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("上传成功: %s -> %s/%s (大小: %d 字节, ETag: %s)\n",
-		localPath, result.Bucket, result.Key, result.Size, result.ETag)
-	return nil
+// UploadDirectory 递归上传本地目录，默认不输出终端进度。
+func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchUploadResult, error) {
+	return p.UploadDirectoryWithProgress(ctx, bucketName, prefix, localDir, concurrent, nil)
 }
 
-// UploadDirectory 递归上传本地目录到存储桶，返回结构化数据
-// localDir 为本地目录路径，prefix 为存储桶中的对象前缀
-// concurrent 参数指定并发数，为 0 时逐个上传
-func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchUploadResult, error) {
+// UploadDirectoryWithProgress 递归上传本地目录并报告对象数量进度。
+func (p *Putter) UploadDirectoryWithProgress(ctx context.Context, bucketName, prefix, localDir string, concurrent int, reporter ProgressReporter) (*BatchUploadResult, error) {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
@@ -117,8 +108,9 @@ func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localD
 		Prefix:   prefix,
 		LocalDir: localDir,
 	}
-	bar := NewProgressBar(len(files), "上传中")
-	defer bar.Done()
+	progress := progressOrNop(reporter)
+	progress.Start(len(files), "上传中")
+	defer progress.Done()
 
 	if concurrent > 0 {
 		var wg sync.WaitGroup
@@ -152,7 +144,7 @@ func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localD
 					batchResult.Success++
 					batchResult.Results = append(batchResult.Results, *result)
 				}
-				bar.Increment()
+				progress.Increment()
 			}(filePath)
 
 			if ctx.Err() != nil {
@@ -179,7 +171,7 @@ func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localD
 				batchResult.Success++
 				batchResult.Results = append(batchResult.Results, *result)
 			}
-			bar.Increment()
+			progress.Increment()
 		}
 	}
 
@@ -187,32 +179,6 @@ func (p *Putter) UploadDirectory(ctx context.Context, bucketName, prefix, localD
 }
 
 var _ io.Reader = (*progressReader)(nil)
-
-// PutDir 递归上传本地目录到存储桶（CLI 直接输出）
-func (p *Putter) PutDir(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchUploadResult, error) {
-	result, err := p.UploadDirectory(ctx, bucketName, prefix, localDir, concurrent)
-	if err != nil || result == nil {
-		return result, err
-	}
-
-	header := "目录上传完成"
-	if ctx.Err() != nil {
-		header = "目录上传已中断"
-	}
-	fmt.Printf("%s: %s -> %s/%s\n", header, localDir, bucketName, prefix)
-	if concurrent > 0 {
-		fmt.Printf("并发数: %d, ", concurrent)
-	}
-	fmt.Printf("成功: %d, 失败: %d\n", result.Success, result.Failed)
-
-	if len(result.Errors) > 0 {
-		fmt.Println("\n失败的文件:")
-		for _, e := range result.Errors {
-			fmt.Printf("  %s -> %s: %s\n", e.LocalPath, e.Key, redactError(e.Err))
-		}
-	}
-	return result, nil
-}
 
 // detectContentType 根据文件扩展名检测 Content-Type
 func detectContentType(filename string) string {

@@ -7,7 +7,6 @@ import (
 	"os/signal"
 
 	"s3m/commands"
-	"s3m/operations"
 )
 
 func main() {
@@ -38,7 +37,6 @@ func run() int {
 
 // init 初始化包，设置命令包的回调函数
 func init() {
-	operations.SetErrorRedactor(commands.Redact)
 	ops := &contextOps{}
 	commands.CtxOps = commands.ContextOps{
 		ConfigPathFn:     ops.ConfigPath,

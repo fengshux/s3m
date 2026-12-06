@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ func newTestMinioClient(t *testing.T, endpoint string, secure bool) (*minio.Clie
 	client, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4("test-access", "test-secret", ""),
 		Secure: secure,
+		Region: "us-east-1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -26,6 +28,7 @@ func newTestMinioClient(t *testing.T, endpoint string, secure bool) (*minio.Clie
 	core, err := minio.NewCore(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4("test-access", "test-secret", ""),
 		Secure: secure,
+		Region: "us-east-1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -43,13 +46,22 @@ func installTestClient(t *testing.T, client *minio.Client, core *minio.Core) {
 }
 
 func executeTestCommand(args ...string) error {
+	_, _, err := executeTestCommandWithOutput(args...)
+	return err
+}
+
+func executeTestCommandWithOutput(args ...string) (string, string, error) {
 	configPath = ""
 	contextName = ""
 	debug = false
+	quiet = false
+	var stdout, stderr bytes.Buffer
 	cmd := NewRootCmd()
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
 	cmd.SetArgs(args)
 	_, err := cmd.ExecuteContextC(context.Background())
-	return NormalizeExecuteError(err)
+	return stdout.String(), stderr.String(), NormalizeExecuteError(err)
 }
 
 func TestArgumentAndConfigErrorsReturnUsageCode(t *testing.T) {
@@ -132,15 +144,64 @@ func TestRecursiveCopyExitCodeByBatchOutcome(t *testing.T) {
 			client, core := newTestMinioClient(t, u.Host, false)
 			installTestClient(t, client, core)
 
-			err = executeTestCommand("copy", "source/prefix/", "dest/backup/", "-r")
+			stdout, stderr, err := executeTestCommandWithOutput("copy", "source/prefix/", "dest/backup/", "-r")
 			if got := ExitCode(err); got != tt.want {
 				t.Fatalf("ExitCode() = %d, want %d (err=%v)", got, tt.want, err)
+			}
+			if stdout != "" {
+				t.Fatalf("复制命令污染 stdout: %q", stdout)
+			}
+			if strings.Contains(stderr, "\r") {
+				t.Fatalf("非 TTY 输出包含动态进度控制符: %q", stderr)
 			}
 			if tt.message != "" && !strings.Contains(err.Error(), tt.message) {
 				t.Fatalf("错误缺少 %q: %v", tt.message, err)
 			}
+			if tt.failed != nil && !strings.Contains(stderr, "失败的对象:") {
+				t.Fatalf("失败清单未写入 stderr: %q", stderr)
+			}
 		})
 	}
+}
+
+func TestRecursiveCopyQuietOutput(t *testing.T) {
+	t.Run("success is silent", func(t *testing.T) {
+		server := newCopyResultServer(t, nil)
+		defer server.Close()
+		u, _ := url.Parse(server.URL)
+		client, core := newTestMinioClient(t, u.Host, false)
+		installTestClient(t, client, core)
+		stdout, stderr, err := executeTestCommandWithOutput("--quiet", "copy", "source/prefix/", "dest/backup/", "-r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stdout != "" || stderr != "" {
+			t.Fatalf("quiet 全成功输出不为空: stdout=%q stderr=%q", stdout, stderr)
+		}
+	})
+
+	t.Run("failures remain visible", func(t *testing.T) {
+		server := newCopyResultServer(t, map[string]bool{"/dest/backup/b.txt": true})
+		defer server.Close()
+		u, _ := url.Parse(server.URL)
+		client, core := newTestMinioClient(t, u.Host, false)
+		installTestClient(t, client, core)
+		stdout, stderr, err := executeTestCommandWithOutput("--quiet", "copy", "source/prefix/", "dest/backup/", "-r")
+		if ExitCode(err) != ExitPartial {
+			t.Fatalf("ExitCode() = %d, want %d", ExitCode(err), ExitPartial)
+		}
+		if stdout != "" {
+			t.Fatalf("quiet 失败污染 stdout: %q", stdout)
+		}
+		for _, want := range []string{"失败: 1", "失败的对象:", "copy denied"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("quiet 失败输出缺少 %q: %q", want, stderr)
+			}
+		}
+		if strings.Contains(stderr, "开始复制") || strings.Contains(stderr, "结束复制") {
+			t.Fatalf("quiet 未关闭进度日志: %q", stderr)
+		}
+	})
 }
 
 func TestListFailurePropagatesWithOperationMetadata(t *testing.T) {

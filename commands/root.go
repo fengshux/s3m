@@ -216,6 +216,7 @@ Context 管理:
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "配置文件路径（默认: ./s3m.conf, ~/.config/s3m/s3m.conf, /etc/s3m/s3m.conf）")
 	rootCmd.PersistentFlags().StringVar(&contextName, "context", "", "指定 context 名称（默认: current-context）")
 	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "启用 HTTP 请求调试输出")
+	rootCmd.PersistentFlags().BoolVarP(&quiet, "quiet", "q", false, "隐藏成功提示、警告和进度（不影响数据、错误和交互确认）")
 	rootCmd.AddCommand(
 		NewContextCmd(), NewPutCmd(), NewListCmd(), NewStatCmd(), NewGetCmd(),
 		NewCatCmd(), NewSignCmd(), NewCopyCmd(), NewDeleteCmd(),
@@ -249,7 +250,10 @@ func NewListCmd() *cobra.Command {
 				return err
 			}
 			metadata := currentMetadata(bucket, prefix, "")
-			err = operations.NewLister(client).List(cmd.Context(), bucket, prefix, recursive, nameOnly)
+			result, err := operations.NewLister(client).ListObjects(cmd.Context(), bucket, prefix, recursive)
+			if err == nil {
+				err = operations.WriteListOutput(outputFor(cmd).DataWriter(), bucket, result.Objects, nameOnly)
+			}
 			return operationError(cmd, "列出对象", metadata, err)
 		},
 	}
@@ -288,7 +292,13 @@ func NewStatCmd() *cobra.Command {
 				return err
 			}
 			metadata := currentMetadata(bucket, objectName, "")
-			err = operations.NewStater(client).Stat(cmd.Context(), bucket, objectName)
+			info, err := operations.NewStater(client).GetObjectInfo(cmd.Context(), bucket, objectName)
+			if err == nil {
+				out := outputFor(cmd)
+				if err = writeStatOutput(out, info); err == nil {
+					out.Statusf("对象状态查询成功:\n")
+				}
+			}
 			return operationError(cmd, "查询对象状态", metadata, err)
 		},
 	}
@@ -337,18 +347,28 @@ func NewGetCmd() *cobra.Command {
 			}
 			metadata := currentMetadata(bucket, objectName, localPath)
 			getter := operations.NewGetter(client)
+			out := outputFor(cmd)
 			if recursive {
 				if localPath == "" {
 					localPath = "."
 					metadata.localPath = localPath
 				}
-				result, err := getter.GetDir(cmd.Context(), bucket, objectName, localPath, concurrent)
+				result, err := getter.DownloadDirectoryWithProgress(cmd.Context(), bucket, objectName, localPath, concurrent, out.progress())
 				if result == nil {
 					return operationError(cmd, "递归下载", metadata, err)
 				}
+				status := "目录下载完成"
+				if cmd.Context().Err() != nil {
+					status = "目录下载已中断"
+				}
+				printBatchSummary(out, fmt.Sprintf("%s: %s/%s -> %s", status, bucket, objectName, localPath), concurrent, result.Success, result.Failed)
+				printDownloadFailures(out, result.Errors)
 				return batchError(cmd, "递归下载", metadata, result.Success, result.Failed, err)
 			}
-			err = getter.Get(cmd.Context(), bucket, objectName, localPath)
+			result, err := getter.DownloadObject(cmd.Context(), bucket, objectName, localPath, nil)
+			if err == nil {
+				out.Statusf("下载成功: %s -> %s\n", result.Key, result.LocalPath)
+			}
 			return operationError(cmd, "下载对象", metadata, err)
 		},
 	}
@@ -380,7 +400,7 @@ func NewCatCmd() *cobra.Command {
 				return err
 			}
 			metadata := currentMetadata(bucket, objectName, "")
-			err = operations.NewCatter(client).Cat(cmd.Context(), bucket, objectName)
+			err = operations.NewCatter(client).WriteContent(cmd.Context(), bucket, objectName, outputFor(cmd).DataWriter())
 			return operationError(cmd, "输出对象内容", metadata, err)
 		},
 	}
@@ -426,14 +446,25 @@ func NewPutCmd() *cobra.Command {
 			}
 			metadata := currentMetadata(bucket, objectName, localPath)
 			putter := operations.NewPutter(client)
+			out := outputFor(cmd)
 			if recursive {
-				result, err := putter.PutDir(cmd.Context(), bucket, objectName, localPath, concurrent)
+				result, err := putter.UploadDirectoryWithProgress(cmd.Context(), bucket, objectName, localPath, concurrent, out.progress())
 				if result == nil {
 					return operationError(cmd, "递归上传", metadata, err)
 				}
+				status := "目录上传完成"
+				if cmd.Context().Err() != nil {
+					status = "目录上传已中断"
+				}
+				printBatchSummary(out, fmt.Sprintf("%s: %s -> %s/%s", status, localPath, bucket, objectName), concurrent, result.Success, result.Failed)
+				printUploadFailures(out, result.Errors)
 				return batchError(cmd, "递归上传", metadata, result.Success, result.Failed, err)
 			}
-			err = putter.Put(cmd.Context(), bucket, objectName, localPath, contentType)
+			result, err := putter.UploadObject(cmd.Context(), bucket, objectName, localPath, contentType, nil)
+			if err == nil {
+				out.Statusf("上传成功: %s -> %s/%s (大小: %d 字节, ETag: %s)\n",
+					localPath, result.Bucket, result.Key, result.Size, result.ETag)
+			}
 			return operationError(cmd, "上传对象", metadata, err)
 		},
 	}
@@ -471,7 +502,10 @@ func NewSignCmd() *cobra.Command {
 				return err
 			}
 			metadata := currentMetadata(bucket, objectName, "")
-			err = operations.NewSigner(client).Sign(cmd.Context(), bucket, objectName, expire)
+			result, err := operations.NewSigner(client).PresignURL(cmd.Context(), bucket, objectName, expire)
+			if err == nil {
+				err = writeSignOutput(outputFor(cmd), result, expire)
+			}
 			return operationError(cmd, "生成签名 URL", metadata, err)
 		},
 	}
@@ -549,6 +583,7 @@ func NewCopyCmd() *cobra.Command {
 			}
 			metadata.detail = fmt.Sprintf("目标: context=%q, bucket=%q, object=%q", targetCtx, destBucket, destObject)
 
+			out := outputFor(cmd)
 			if toContext == "" || toContext == srcCtx {
 				sameClient, sameCore, err := clientForContext(srcCtx)
 				if err != nil {
@@ -557,16 +592,31 @@ func NewCopyCmd() *cobra.Command {
 				metadata.client = sameClient
 				copier := operations.NewCopier(sameClient, sameCore)
 				if recursive {
-					result, err := copier.CopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
+					result, err := copier.CopyDirectoryWithProgress(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent, out.progress())
 					if result == nil {
 						return operationError(cmd, "递归复制", metadata, err)
 					}
+					status := "目录复制完成"
+					if cmd.Context().Err() != nil {
+						status = "目录复制已中断"
+					}
+					printBatchSummary(out, fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcObject, destBucket, destObject), concurrent, result.Success, result.Failed)
+					printCopyFailures(out, result.Errors)
 					return batchError(cmd, "递归复制", metadata, result.Success, result.Failed, err)
 				}
+				var result *operations.CopyResult
 				if bigFile {
-					err = copier.MultipartCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+					result, err = copier.MultipartCopyObjectWithProgress(cmd.Context(), srcBucket, srcObject, destBucket, destObject, out.progress())
+					if err == nil {
+						out.Statusf("分片复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
+							result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
+					}
 				} else {
-					err = copier.Copy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+					result, err = copier.CopyObject(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+					if err == nil {
+						out.Statusf("复制成功: %s/%s -> %s/%s (ETag: %s)\n",
+							result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.ETag)
+					}
 				}
 				return operationError(cmd, "复制对象", metadata, err)
 			}
@@ -582,18 +632,28 @@ func NewCopyCmd() *cobra.Command {
 			metadata.client = srcClient
 			metadata.detail = fmt.Sprintf("目标: context=%q, endpoint=%q, bucket=%q, object=%q", toContext, endpointOf(destClient), destBucket, destObject)
 			if bigFile {
-				fmt.Println("提示: 跨 context 复制忽略 -b，分片由流式上传自动处理")
+				out.Statusf("提示: 跨 context 复制忽略 -b，分片由流式上传自动处理\n")
 			}
 
 			crossCopier := operations.NewCrossCopier(srcClient, destClient)
 			if recursive {
-				result, err := crossCopier.CrossCopyDir(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent)
+				result, err := crossCopier.CrossCopyDirectoryWithProgress(cmd.Context(), srcBucket, srcObject, destBucket, destObject, concurrent, out.progress())
 				if result == nil {
 					return operationError(cmd, "跨 context 递归复制", metadata, err)
 				}
+				status := "跨 context 目录复制完成"
+				if cmd.Context().Err() != nil {
+					status = "跨 context 目录复制已中断"
+				}
+				printBatchSummary(out, fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcObject, destBucket, destObject), concurrent, result.Success, result.Failed)
+				printCopyFailures(out, result.Errors)
 				return batchError(cmd, "跨 context 递归复制", metadata, result.Success, result.Failed, err)
 			}
-			err = crossCopier.CrossCopy(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+			result, err := crossCopier.CrossCopyObject(cmd.Context(), srcBucket, srcObject, destBucket, destObject)
+			if err == nil {
+				out.Statusf("跨 context 复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
+					result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
+			}
 			return operationError(cmd, "跨 context 复制", metadata, err)
 		},
 	}
@@ -648,14 +708,35 @@ func NewDeleteCmd() *cobra.Command {
 			}
 			metadata := currentMetadata(bucket, object, "")
 			deleter := operations.NewDeleter(client)
+			out := outputFor(cmd)
+			target := fmt.Sprintf("%s/%s", bucket, object)
+			if !force {
+				confirmed, err := confirmDeletion(out, target)
+				if err != nil {
+					return operationError(cmd, "删除对象", metadata, err)
+				}
+				if !confirmed {
+					out.Statusf("已取消删除\n")
+					return nil
+				}
+			}
 			if recursive {
-				result, err := deleter.DeleteDir(cmd.Context(), bucket, object, force, concurrent)
+				result, err := deleter.DeleteDirectoryObjectsWithProgress(cmd.Context(), bucket, object, concurrent, out.progress())
 				if result == nil {
 					return operationError(cmd, "递归删除", metadata, err)
 				}
+				status := "目录删除完成"
+				if cmd.Context().Err() != nil {
+					status = "目录删除已中断"
+				}
+				printBatchSummary(out, fmt.Sprintf("%s: %s", status, target), concurrent, result.Success, result.Failed)
+				printDeleteFailures(out, result.Errors)
 				return batchError(cmd, "递归删除", metadata, result.Success, result.Failed, err)
 			}
-			err = deleter.Delete(cmd.Context(), bucket, object, force)
+			err = deleter.DeleteObject(cmd.Context(), bucket, object)
+			if err == nil {
+				out.Statusf("删除成功: %s\n", target)
+			}
 			return operationError(cmd, "删除对象", metadata, err)
 		},
 	}

@@ -70,6 +70,7 @@ func TestCLIProcessUsageAndConfigExitCodes(t *testing.T) {
 		{name: "unknown command", args: []string{"not-a-command"}, want: 2},
 		{name: "unknown flag", args: []string{"list", "bucket/", "--unknown"}, want: 2},
 		{name: "missing config", args: []string{"--config", missingConfig, "stat", "bucket/object"}, want: 2},
+		{name: "quiet keeps config error", args: []string{"--quiet", "--config", missingConfig, "stat", "bucket/object"}, want: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -101,6 +102,54 @@ ctx.test.secretkey=test-secret-key
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestCLIProcessRedirectedDataStreams(t *testing.T) {
+	content := []byte("object-content\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bucket/" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>prefix/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>prefix/a.txt</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified><ETag>"a"</ETag><Size>1</Size></Contents></ListBucketResult>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+		w.Header().Set("Last-Modified", "Fri, 02 Jan 2026 03:04:05 GMT")
+		w.Header().Set("ETag", `"etag"`)
+		_, _ = w.Write(content)
+	}))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := writeCLIConfig(t, u.Host)
+
+	t.Run("name only stdout is clean", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		cmd := helperCommand(t, "--config", config, "list", "bucket/prefix/", "--name-only")
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if got := processExitCode(t, cmd, &stdout, &stderr); got != 0 {
+			t.Fatalf("退出码 = %d, stderr=%s", got, stderr.String())
+		}
+		if stdout.String() != "bucket/prefix/a.txt\n" || stderr.Len() != 0 {
+			t.Fatalf("纯路径重定向输出受污染: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("cat stdout is byte exact", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		cmd := helperCommand(t, "--config", config, "cat", "bucket/object")
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if got := processExitCode(t, cmd, &stdout, &stderr); got != 0 {
+			t.Fatalf("退出码 = %d, stderr=%s", got, stderr.String())
+		}
+		if !bytes.Equal(stdout.Bytes(), content) || stderr.Len() != 0 {
+			t.Fatalf("cat 重定向输出受污染: stdout=%q stderr=%q", stdout.Bytes(), stderr.String())
+		}
+	})
 }
 
 func TestCLIProcessSIGINTReturns130(t *testing.T) {
@@ -172,6 +221,9 @@ func TestCLIProcessDeleteConfirmation(t *testing.T) {
 		if got := processExitCode(t, cmd, &stdout, &stderr); got != 0 {
 			t.Fatalf("退出码 = %d, want 0\nstdout=%s\nstderr=%s", got, stdout.String(), stderr.String())
 		}
+		if stdout.Len() != 0 || !strings.Contains(stderr.String(), "确定要删除") || !strings.Contains(stderr.String(), "已取消") {
+			t.Fatalf("确认和取消状态未写入 stderr: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
 	})
 	t.Run("confirmation read failure returns one", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -180,6 +232,9 @@ func TestCLIProcessDeleteConfirmation(t *testing.T) {
 		cmd.Stderr = &stderr
 		if got := processExitCode(t, cmd, &stdout, &stderr); got != 1 {
 			t.Fatalf("退出码 = %d, want 1\nstdout=%s\nstderr=%s", got, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 || !strings.Contains(stderr.String(), "读取删除确认失败") {
+			t.Fatalf("确认读取失败未写入 stderr: stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
 	})
 }

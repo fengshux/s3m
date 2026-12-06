@@ -49,18 +49,6 @@ func (c *Copier) CopyObject(ctx context.Context, srcBucket, srcObject, destBucke
 	}, nil
 }
 
-// Copy 复制对象到目标位置（CLI 直接输出）
-func (c *Copier) Copy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
-	result, err := c.CopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("复制成功: %s/%s -> %s/%s (ETag: %s)\n",
-		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.ETag)
-	return nil
-}
-
 // objectCopyFn 单个对象的复制实现，由 copyTree 调用。
 // 服务端复制与跨 context 流式复制各自提供不同实现。
 type objectCopyFn func(ctx context.Context, srcKey, dstKey string) (*CopyResult, error)
@@ -71,6 +59,12 @@ type objectCopyFn func(ctx context.Context, srcKey, dstKey string) (*CopyResult,
 func copyTree(ctx context.Context, srcLister *Lister,
 	srcBucket, srcPrefix, destBucket, destPrefix string,
 	concurrent int, desc string, copyFn objectCopyFn) *BatchCopyResult {
+	return copyTreeWithProgress(ctx, srcLister, srcBucket, srcPrefix, destBucket, destPrefix, concurrent, desc, copyFn, nil)
+}
+
+func copyTreeWithProgress(ctx context.Context, srcLister *Lister,
+	srcBucket, srcPrefix, destBucket, destPrefix string,
+	concurrent int, desc string, copyFn objectCopyFn, reporter ProgressReporter) *BatchCopyResult {
 
 	if srcPrefix != "" && !strings.HasSuffix(srcPrefix, "/") {
 		srcPrefix += "/"
@@ -82,8 +76,9 @@ func copyTree(ctx context.Context, srcLister *Lister,
 		SrcPrefix:  srcPrefix,
 		DestPrefix: destPrefix,
 	}
-	bar := NewProgressBar(0, desc)
-	defer bar.Done()
+	progress := progressOrNop(reporter)
+	progress.Start(0, desc)
+	defer progress.Done()
 
 	destKeyFor := func(srcKey string) (string, bool) {
 		relPath := strings.TrimPrefix(srcKey, srcPrefix)
@@ -124,7 +119,7 @@ func copyTree(ctx context.Context, srcLister *Lister,
 				break
 			}
 
-			bar.AddTotal(1)
+			progress.AddTotal(1)
 			wg.Add(1)
 			go func(srcKey, dstKey string) {
 				defer wg.Done()
@@ -140,7 +135,7 @@ func copyTree(ctx context.Context, srcLister *Lister,
 					batchResult.Success++
 					batchResult.Results = append(batchResult.Results, *copyResult)
 				}
-				bar.Increment()
+				progress.Increment()
 			}(result.Object.Key, destObject)
 		}
 		wg.Wait()
@@ -163,7 +158,7 @@ func copyTree(ctx context.Context, srcLister *Lister,
 				continue
 			}
 
-			bar.AddTotal(1)
+			progress.AddTotal(1)
 			copyResult, err := copyFn(ctx, result.Object.Key, destObject)
 			if err != nil {
 				batchResult.Failed++
@@ -174,55 +169,25 @@ func copyTree(ctx context.Context, srcLister *Lister,
 				batchResult.Success++
 				batchResult.Results = append(batchResult.Results, *copyResult)
 			}
-			bar.Increment()
+			progress.Increment()
 		}
 	}
 
 	return batchResult
 }
 
-// printBatchCopyResult 输出批量复制结果（CLI）
-func printBatchCopyResult(result *BatchCopyResult, header string, concurrent int) {
-	fmt.Println(header)
-	if concurrent > 0 {
-		fmt.Printf("并发数: %d, ", concurrent)
-	}
-	fmt.Printf("成功: %d, 失败: %d\n", result.Success, result.Failed)
-
-	if len(result.Errors) > 0 {
-		fmt.Println("\n失败的对象:")
-		for _, e := range result.Errors {
-			fmt.Printf("  %s -> %s: %s\n", e.SrcKey, e.DstKey, redactError(e.Err))
-		}
-	}
+// CopyDirectory 递归复制整个目录，默认不输出终端进度。
+func (c *Copier) CopyDirectory(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
+	return c.CopyDirectoryWithProgress(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent, nil)
 }
 
-// CopyDirectory 递归复制整个目录，返回结构化数据
-// 使用流式方式列出对象，边列出边复制
-// concurrent 参数指定并发数，为 0 时逐个复制
-func (c *Copier) CopyDirectory(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
+// CopyDirectoryWithProgress 递归复制整个目录并报告对象数量进度。
+func (c *Copier) CopyDirectoryWithProgress(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int, reporter ProgressReporter) (*BatchCopyResult, error) {
 	copyFn := func(ctx context.Context, srcKey, dstKey string) (*CopyResult, error) {
 		return c.CopyObject(ctx, srcBucket, srcKey, destBucket, dstKey)
 	}
-	return copyTree(ctx, NewLister(c.client),
-		srcBucket, srcPrefix, destBucket, destPrefix, concurrent, "复制中", copyFn), nil
-}
-
-// CopyDir 递归复制整个目录（CLI 直接输出）
-// concurrent 参数指定并发数，为 0 时逐个复制
-func (c *Copier) CopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
-	result, err := c.CopyDirectory(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent)
-	if err != nil || result == nil {
-		return result, err
-	}
-
-	status := "目录复制完成"
-	if ctx.Err() != nil {
-		status = "目录复制已中断"
-	}
-	header := fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcPrefix, destBucket, destPrefix)
-	printBatchCopyResult(result, header, concurrent)
-	return result, nil
+	return copyTreeWithProgress(ctx, NewLister(c.client),
+		srcBucket, srcPrefix, destBucket, destPrefix, concurrent, "复制中", copyFn, reporter), nil
 }
 
 // ==================== 分片复制（大文件） ====================
@@ -232,8 +197,13 @@ const (
 	maxPartsCount   = 10000            // S3 最大分片数量
 )
 
-// MultipartCopyObject 分片复制大文件，返回结构化数据
+// MultipartCopyObject 分片复制大文件，默认不输出终端进度。
 func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) (*CopyResult, error) {
+	return c.MultipartCopyObjectWithProgress(ctx, srcBucket, srcObject, destBucket, destObject, nil)
+}
+
+// MultipartCopyObjectWithProgress 分片复制大文件并报告分片进度。
+func (c *Copier) MultipartCopyObjectWithProgress(ctx context.Context, srcBucket, srcObject, destBucket, destObject string, reporter ProgressReporter) (*CopyResult, error) {
 	// 1. 获取源对象信息
 	srcInfo, err := c.core.StatObject(ctx, srcBucket, srcObject, minio.StatObjectOptions{})
 	if err != nil {
@@ -264,7 +234,9 @@ func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, 
 	var parts []minio.CompletePart
 	partCount := int(math.Ceil(float64(objectSize) / float64(partSize)))
 
-	bar := NewProgressBar(partCount, "分片复制")
+	progress := progressOrNop(reporter)
+	progress.Start(partCount, "分片复制")
+	defer progress.Done()
 
 	for i := range partCount {
 		partNumber := i + 1
@@ -278,15 +250,12 @@ func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, 
 		part, err := c.core.CopyObjectPart(ctx, srcBucket, srcObject,
 			destBucket, destObject, uploadID, partNumber, startOffset, length, nil)
 		if err != nil {
-			bar.Done()
 			return nil, fmt.Errorf("分片 %d 复制失败: %w", partNumber, err)
 		}
 
 		parts = append(parts, part)
-		bar.Increment()
+		progress.Increment()
 	}
-
-	bar.Done()
 
 	// 5. 完成分片上传
 	uploadInfo, err := c.core.CompleteMultipartUpload(ctx, destBucket, destObject, uploadID, parts, minio.PutObjectOptions{})
@@ -304,18 +273,6 @@ func (c *Copier) MultipartCopyObject(ctx context.Context, srcBucket, srcObject, 
 		Size:      objectSize,
 		ETag:      uploadInfo.ETag,
 	}, nil
-}
-
-// MultipartCopy 分片复制大文件（CLI 直接输出）
-func (c *Copier) MultipartCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
-	result, err := c.MultipartCopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("分片复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
-		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
-	return nil
 }
 
 // calculatePartSize 计算合适的分片大小
@@ -384,41 +341,16 @@ func (c *CrossCopier) CrossCopyObject(ctx context.Context, srcBucket, srcObject,
 	}, nil
 }
 
-// CrossCopy 跨 endpoint 流式复制单个对象（CLI 直接输出）
-func (c *CrossCopier) CrossCopy(ctx context.Context, srcBucket, srcObject, destBucket, destObject string) error {
-	result, err := c.CrossCopyObject(ctx, srcBucket, srcObject, destBucket, destObject)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("跨 context 复制成功: %s/%s -> %s/%s (大小: %d 字节, ETag: %s)\n",
-		result.SrcBucket, result.SrcKey, result.DstBucket, result.DstKey, result.Size, result.ETag)
-	return nil
+// CrossCopyDirectory 跨 endpoint 递归复制整个目录，默认不输出终端进度。
+func (c *CrossCopier) CrossCopyDirectory(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
+	return c.CrossCopyDirectoryWithProgress(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent, nil)
 }
 
-// CrossCopyDirectory 跨 endpoint 递归复制整个目录，返回结构化数据。
-// 列举使用源端 client，复制逐个走流式中转。
-// concurrent 参数指定并发数，为 0 时逐个复制。
-func (c *CrossCopier) CrossCopyDirectory(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
+// CrossCopyDirectoryWithProgress 跨 endpoint 递归复制并报告对象数量进度。
+func (c *CrossCopier) CrossCopyDirectoryWithProgress(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int, reporter ProgressReporter) (*BatchCopyResult, error) {
 	copyFn := func(ctx context.Context, srcKey, dstKey string) (*CopyResult, error) {
 		return c.CrossCopyObject(ctx, srcBucket, srcKey, destBucket, dstKey)
 	}
-	return copyTree(ctx, NewLister(c.srcClient),
-		srcBucket, srcPrefix, destBucket, destPrefix, concurrent, "跨 context 复制中", copyFn), nil
-}
-
-// CrossCopyDir 跨 endpoint 递归复制整个目录（CLI 直接输出）
-func (c *CrossCopier) CrossCopyDir(ctx context.Context, srcBucket, srcPrefix, destBucket, destPrefix string, concurrent int) (*BatchCopyResult, error) {
-	result, err := c.CrossCopyDirectory(ctx, srcBucket, srcPrefix, destBucket, destPrefix, concurrent)
-	if err != nil || result == nil {
-		return result, err
-	}
-
-	status := "跨 context 目录复制完成"
-	if ctx.Err() != nil {
-		status = "跨 context 目录复制已中断"
-	}
-	header := fmt.Sprintf("%s: %s/%s -> %s/%s", status, srcBucket, srcPrefix, destBucket, destPrefix)
-	printBatchCopyResult(result, header, concurrent)
-	return result, nil
+	return copyTreeWithProgress(ctx, NewLister(c.srcClient),
+		srcBucket, srcPrefix, destBucket, destPrefix, concurrent, "跨 context 复制中", copyFn, reporter), nil
 }

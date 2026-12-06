@@ -292,6 +292,27 @@ esac
 
 错误统一写入 stderr，并尽量包含 context、endpoint、bucket、对象和本地路径等定位信息；凭据、认证头和签名参数会被脱敏。CLI 收到 Ctrl+C 后停止调度新任务，取消并等待已启动任务，再执行分片上传等资源清理。TUI 活动任务的取消和后台管理不属于当前退出码契约范围。
 
+#### stdout、stderr 与 quiet
+
+| 内容 | 输出流 |
+| --- | --- |
+| 对象路径、列表和元数据字段、签名结果、对象原始内容 | stdout |
+| 成功提示、警告、进度和全成功批量摘要 | stderr |
+| 操作错误、批量失败摘要和失败清单 | stderr |
+| 删除确认和交互输入提示 | stderr |
+
+因此，上传、下载、复制和删除成功时 stdout 为空，适合将数据输出与日志分别重定向：
+
+```bash
+s3m list bucket/photos/ -r --name-only > paths.txt 2> s3m.log
+s3m cat bucket/file.bin > file.bin 2> s3m.log
+s3m put ./dist bucket/assets/ -r > transfer.out 2> transfer.log
+```
+
+全局 `--quiet` / `-q` 隐藏成功提示、警告、进度和全成功摘要，但不会隐藏数据、错误、批量失败清单或交互确认，也不会改变退出码。显式 `--debug` 的跟踪输出不受 quiet 影响；无子命令的 TUI 模式不使用该选项。
+
+进度是否动态显示以 stderr 是否为 TTY 为准。stderr 是终端时，动态进度只写 stderr；管道、文件重定向和 CI 等非 TTY 环境下，不使用 `\r` 动态条，每个任务只输出开始和结束两条简洁进度日志。quiet 会同时关闭这两种进度形式。
+
 #### 列出对象
 
 ```bash

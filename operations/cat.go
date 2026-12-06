@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/minio/minio-go/v7"
 )
@@ -46,15 +45,15 @@ func (c *Catter) ReadContent(ctx context.Context, bucketName, objectName string)
 	}, nil
 }
 
-// Cat 输出对象内容到标准输出
-func (c *Catter) Cat(ctx context.Context, bucketName, objectName string) error {
+// WriteContent 将对象原始内容写入指定 writer，不添加任何提示文本。
+func (c *Catter) WriteContent(ctx context.Context, bucketName, objectName string, w io.Writer) error {
 	object, err := c.client.GetObject(ctx, bucketName, objectName, minio.GetObjectOptions{})
 	if err != nil {
 		return fmt.Errorf("获取对象失败: %w", err)
 	}
 	defer object.Close()
 
-	if _, err = io.Copy(os.Stdout, object); err != nil {
+	if _, err = io.Copy(w, object); err != nil {
 		return fmt.Errorf("输出对象内容失败: %w", err)
 	}
 	return nil

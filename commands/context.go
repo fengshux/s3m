@@ -71,7 +71,7 @@ accesskey/secretkey 加密存储（机器绑定）。
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return listContexts()
+			return listContexts(cmd)
 		},
 	}
 	cmd.AddCommand(
@@ -89,21 +89,22 @@ func newContextListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return listContexts()
+			return listContexts(cmd)
 		},
 	}
 }
 
-func listContexts() error {
+func listContexts(cmd *cobra.Command) error {
 	infos, err := CtxOps.ListFn()
 	if err != nil {
 		return NewConfigError(err)
 	}
+	out := outputFor(cmd)
 	if CtxOps.ReadOnlyFn != nil && CtxOps.ReadOnlyFn() {
-		fmt.Printf("(只读模式：使用 --config=%s，明文 conf 不允许写入)\n\n", CtxOps.configPath())
+		out.Statusf("(只读模式：使用 --config=%s，明文 conf 不允许写入)\n\n", CtxOps.configPath())
 	}
 	if len(infos) == 0 {
-		fmt.Println("未找到任何 context")
+		out.Statusf("未找到任何 context\n")
 		return nil
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Name < infos[j].Name })
@@ -114,7 +115,9 @@ func listContexts() error {
 			marker = "* "
 			cur = " (current)"
 		}
-		fmt.Printf("%s%-20s%s  %s\n", marker, info.Name, cur, info.Endpoint)
+		if err := out.Dataf("%s%-20s%s  %s\n", marker, info.Name, cur, info.Endpoint); err != nil {
+			return fmt.Errorf("输出 context 列表失败: %w", err)
+		}
 	}
 	return nil
 }
@@ -130,13 +133,15 @@ func newContextCurrentCmd() *cobra.Command {
 				if err != nil {
 					return NewConfigError(err)
 				}
-				fmt.Println(name)
+				if err := outputFor(cmd).Dataf("%s\n", name); err != nil {
+					return fmt.Errorf("输出当前 context 失败: %w", err)
+				}
 				return nil
 			}
 			if err := CtxOps.SetCurrentFn(args[0]); err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("已设置默认 context 为 %q\n", args[0])
+			outputFor(cmd).Statusf("已设置默认 context 为 %q\n", args[0])
 			return nil
 		},
 	}
@@ -151,7 +156,7 @@ func newContextUseCmd() *cobra.Command {
 			if err := CtxOps.SetCurrentFn(args[0]); err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("默认 context 已切换为 %q\n", args[0])
+			outputFor(cmd).Statusf("默认 context 已切换为 %q\n", args[0])
 			return nil
 		},
 	}
@@ -166,7 +171,7 @@ func newContextSetDefaultCmd() *cobra.Command {
 			if err := CtxOps.SetCurrentFn(args[0]); err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("已设置默认 context 为 %q\n", args[0])
+			outputFor(cmd).Statusf("已设置默认 context 为 %q\n", args[0])
 			return nil
 		},
 	}
@@ -188,15 +193,19 @@ func newContextShowCmd() *cobra.Command {
 			if err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Println("Context 信息:")
-			fmt.Printf("  Name:      %s\n", info.Name)
-			if info.IsCurrent {
-				fmt.Println("  Current:   yes")
+			out := outputFor(cmd)
+			if err := out.Dataf("Context 信息:\n  Name:      %s\n", info.Name); err != nil {
+				return fmt.Errorf("输出 context 详情失败: %w", err)
 			}
-			fmt.Printf("  Endpoint:  %s\n", info.Endpoint)
-			fmt.Printf("  UseSSL:    %t\n", info.UseSSL)
-			fmt.Printf("  AccessKey: %s\n", ak)
-			fmt.Printf("  SecretKey: %s\n", sk)
+			if info.IsCurrent {
+				if err := out.Dataf("  Current:   yes\n"); err != nil {
+					return fmt.Errorf("输出 context 详情失败: %w", err)
+				}
+			}
+			if err := out.Dataf("  Endpoint:  %s\n  UseSSL:    %t\n  AccessKey: %s\n  SecretKey: %s\n",
+				info.Endpoint, info.UseSSL, ak, sk); err != nil {
+				return fmt.Errorf("输出 context 详情失败: %w", err)
+			}
 			return nil
 		},
 	}
@@ -208,32 +217,33 @@ func newContextSetCmd() *cobra.Command {
 		Short: "交互式创建或更新 context",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return setContext(args[0])
+			return setContext(cmd, args[0])
 		},
 	}
 }
 
-func setContext(name string) error {
-	fmt.Printf("设置 context %q:\n", name)
-	endpoint, err := readInput("Endpoint: ")
+func setContext(cmd *cobra.Command, name string) error {
+	out := outputFor(cmd)
+	out.Promptf("设置 context %q:\n", name)
+	endpoint, err := readInput(out, "Endpoint: ")
 	if err != nil {
 		return err
 	}
 	if endpoint == "" {
 		return NewUsageError(fmt.Errorf("Endpoint 不能为空"))
 	}
-	accesskey, err := readInput("AccessKey: ")
+	accesskey, err := readInput(out, "AccessKey: ")
 	if err != nil {
 		return err
 	}
-	secretkey, err := readInput("SecretKey: ")
+	secretkey, err := readInput(out, "SecretKey: ")
 	if err != nil {
 		return err
 	}
 	if accesskey == "" || secretkey == "" {
 		return NewUsageError(fmt.Errorf("AccessKey 和 SecretKey 不能为空"))
 	}
-	useSSLInput, err := readInput("UseSSL (true/false, 默认 true): ")
+	useSSLInput, err := readInput(out, "UseSSL (true/false, 默认 true): ")
 	if err != nil {
 		return err
 	}
@@ -249,7 +259,7 @@ func setContext(name string) error {
 	if err := CtxOps.UpsertFn(name, endpoint, useSSL, accesskey, secretkey); err != nil {
 		return NewConfigError(err)
 	}
-	fmt.Printf("Context %q 已保存到 %s（加密存储，绑定当前机器）\n", name, CtxOps.configPath())
+	out.Statusf("Context %q 已保存到 %s（加密存储，绑定当前机器）\n", name, CtxOps.configPath())
 	return nil
 }
 
@@ -262,7 +272,7 @@ func newContextRenameCmd() *cobra.Command {
 			if err := CtxOps.RenameFn(args[0], args[1]); err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("Context 已从 %q 重命名为 %q\n", args[0], args[1])
+			outputFor(cmd).Statusf("Context 已从 %q 重命名为 %q\n", args[0], args[1])
 			return nil
 		},
 	}
@@ -277,21 +287,21 @@ func newContextDeleteCmd() *cobra.Command {
 		Args:    usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
-				fmt.Printf("确定要删除 context %q 吗？(y/N): ", args[0])
+				outputFor(cmd).Promptf("确定要删除 context %q 吗？(y/N): ", args[0])
 				ans, err := stdinReader.ReadString('\n')
 				if err != nil {
 					return fmt.Errorf("读取删除确认失败: %w", err)
 				}
 				ans = strings.TrimSpace(strings.ToLower(ans))
 				if ans != "y" && ans != "yes" {
-					fmt.Println("已取消")
+					outputFor(cmd).Statusf("已取消\n")
 					return nil
 				}
 			}
 			if err := CtxOps.DeleteFn(args[0]); err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("Context %q 已删除\n", args[0])
+			outputFor(cmd).Statusf("Context %q 已删除\n", args[0])
 			return nil
 		},
 	}
@@ -323,9 +333,10 @@ func newContextImportCmd() *cobra.Command {
 			if err != nil {
 				return NewConfigError(err)
 			}
-			fmt.Printf("已从 %s 导入 %d 个 context: %s\n", args[0], len(imported), strings.Join(imported, ", "))
+			out := outputFor(cmd)
+			out.Statusf("已从 %s 导入 %d 个 context: %s\n", args[0], len(imported), strings.Join(imported, ", "))
 			if name, err := CtxOps.CurrentFn(); err == nil {
-				fmt.Printf("current-context: %s\n", name)
+				out.Statusf("current-context: %s\n", name)
 			}
 			return nil
 		},
@@ -335,8 +346,8 @@ func newContextImportCmd() *cobra.Command {
 // 共享的 stdin reader，避免 bufio 缓冲丢失
 var stdinReader = bufio.NewReader(os.Stdin)
 
-func readInput(prompt string) (string, error) {
-	fmt.Print(prompt)
+func readInput(out *Output, prompt string) (string, error) {
+	out.Promptf("%s", prompt)
 	input, err := stdinReader.ReadString('\n')
 	if err != nil {
 		return "", fmt.Errorf("读取输入失败: %w", err)

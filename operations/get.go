@@ -81,20 +81,13 @@ func (g *Getter) ReadObject(ctx context.Context, bucketName, objectName string) 
 	}, nil
 }
 
-// Get 下载对象到本地（CLI 直接输出）
-func (g *Getter) Get(ctx context.Context, bucketName, objectName, outputPath string) error {
-	result, err := g.DownloadObject(ctx, bucketName, objectName, outputPath, nil)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("下载成功: %s -> %s\n", result.Key, result.LocalPath)
-	return nil
+// DownloadDirectory 递归下载整个目录，默认不输出终端进度。
+func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchDownloadResult, error) {
+	return g.DownloadDirectoryWithProgress(ctx, bucketName, prefix, localDir, concurrent, nil)
 }
 
-// DownloadDirectory 递归下载整个目录，返回结构化数据
-// 使用流式方式列出对象，边列出边下载
-// concurrent 参数指定并发数，为 0 时逐个下载
-func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchDownloadResult, error) {
+// DownloadDirectoryWithProgress 递归下载整个目录并报告对象数量进度。
+func (g *Getter) DownloadDirectoryWithProgress(ctx context.Context, bucketName, prefix, localDir string, concurrent int, reporter ProgressReporter) (*BatchDownloadResult, error) {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
@@ -112,8 +105,9 @@ func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, loca
 		Prefix:   prefix,
 		LocalDir: localDir,
 	}
-	bar := NewProgressBar(0, "下载中")
-	defer bar.Done()
+	progress := progressOrNop(reporter)
+	progress.Start(0, "下载中")
+	defer progress.Done()
 
 	localPathFor := func(key string) (string, bool) {
 		relPath := strings.TrimPrefix(key, prefix)
@@ -160,7 +154,7 @@ func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, loca
 				break
 			}
 
-			bar.AddTotal(1)
+			progress.AddTotal(1)
 			wg.Add(1)
 			go func(key, local string) {
 				defer wg.Done()
@@ -176,7 +170,7 @@ func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, loca
 					batchResult.Success++
 					batchResult.Results = append(batchResult.Results, *dlResult)
 				}
-				bar.Increment()
+				progress.Increment()
 			}(result.Object.Key, localPath)
 		}
 		wg.Wait()
@@ -206,7 +200,7 @@ func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, loca
 				continue
 			}
 
-			bar.AddTotal(1)
+			progress.AddTotal(1)
 			dlResult, err := g.DownloadObject(ctx, bucketName, result.Object.Key, localPath, nil)
 			if err != nil {
 				batchResult.Failed++
@@ -217,35 +211,9 @@ func (g *Getter) DownloadDirectory(ctx context.Context, bucketName, prefix, loca
 				batchResult.Success++
 				batchResult.Results = append(batchResult.Results, *dlResult)
 			}
-			bar.Increment()
+			progress.Increment()
 		}
 	}
 
 	return batchResult, nil
-}
-
-// GetDir 递归下载整个目录（CLI 直接输出）
-func (g *Getter) GetDir(ctx context.Context, bucketName, prefix, localDir string, concurrent int) (*BatchDownloadResult, error) {
-	result, err := g.DownloadDirectory(ctx, bucketName, prefix, localDir, concurrent)
-	if err != nil || result == nil {
-		return result, err
-	}
-
-	header := "目录下载完成"
-	if ctx.Err() != nil {
-		header = "目录下载已中断"
-	}
-	fmt.Printf("%s: %s/%s -> %s\n", header, bucketName, prefix, localDir)
-	if concurrent > 0 {
-		fmt.Printf("并发数: %d, ", concurrent)
-	}
-	fmt.Printf("成功: %d, 失败: %d\n", result.Success, result.Failed)
-
-	if len(result.Errors) > 0 {
-		fmt.Println("\n失败的对象:")
-		for _, e := range result.Errors {
-			fmt.Printf("  %s -> %s: %s\n", e.Key, e.LocalPath, redactError(e.Err))
-		}
-	}
-	return result, nil
 }

@@ -34,19 +34,3 @@ func (s *Stater) GetObjectInfo(ctx context.Context, bucketName, objectName strin
 		Metadata:     objInfo.Metadata,
 	}, nil
 }
-
-// Stat 查询对象元数据（CLI 直接输出）
-func (s *Stater) Stat(ctx context.Context, bucketName, objectName string) error {
-	info, err := s.GetObjectInfo(ctx, bucketName, objectName)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("对象状态查询成功:\n")
-	fmt.Printf("  对象名: %s\n", info.Key)
-	fmt.Printf("  大小: %.2f MB (%.0f 字节)\n", float64(info.Size)/1024/1024, float64(info.Size))
-	fmt.Printf("  ETag: %s\n", info.ETag)
-	fmt.Printf("  最后修改时间: %s\n", info.LastModified.Local().Format("2006-01-02 15:04:05"))
-	fmt.Printf("  Content-Type: %s\n", info.ContentType)
-	return nil
-}
