@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/minio/minio-go/v7"
 )
@@ -24,13 +25,18 @@ func (s *Stater) GetObjectInfo(ctx context.Context, bucketName, objectName strin
 		return nil, fmt.Errorf("查询对象状态失败: %w", err)
 	}
 
+	storageClass := objInfo.StorageClass
+	if storageClass == "" {
+		// 部分 MinIO 版本的 StatObject 只在 metadata 中保留该响应头。
+		storageClass = http.Header(objInfo.Metadata).Get("X-Amz-Storage-Class")
+	}
 	return &ObjectInfo{
 		Key:          objInfo.Key,
 		Size:         objInfo.Size,
 		LastModified: objInfo.LastModified,
 		ETag:         objInfo.ETag,
 		ContentType:  objInfo.ContentType,
-		StorageClass: objInfo.StorageClass,
+		StorageClass: storageClass,
 		Metadata:     objInfo.Metadata,
 	}, nil
 }

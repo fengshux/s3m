@@ -313,6 +313,31 @@ s3m put ./dist bucket/assets/ -r > transfer.out 2> transfer.log
 
 进度是否动态显示以 stderr 是否为 TTY 为准。stderr 是终端时，动态进度只写 stderr；管道、文件重定向和 CI 等非 TTY 环境下，不使用 `\r` 动态条，每个任务只输出开始和结束两条简洁进度日志。quiet 会同时关闭这两种进度形式。
 
+#### 机器可读输出
+
+```bash
+s3m list bucket/photos/ --output jsonl       # 每行一个独立 JSON 记录
+s3m stat bucket/file.txt --output json      # 单个 JSON 对象
+s3m context list --output json              # context JSON 数组
+s3m sign bucket/file.txt --url-only         # 只输出签名 URL
+```
+
+`list` 支持 `--output text|name|jsonl`，默认 `text`。`--output=name` 与原有 `--name-only` 完全等价；同时使用 `--name-only` 和显式的其他格式会作为参数冲突返回退出码 `2`。`stat` 与 `context list` 支持 `--output text|json`，裸 `s3m context --output json` 与 `context list` 等价。
+
+对象 JSON 的公共字段为：
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `bucket` / `key` | 字符串；bucket 与完整对象 key |
+| `type` | `object` 或非递归列举产生的 `prefix` |
+| `size` | 对象的整数字节数；prefix 为 `null` |
+| `last_modified` | UTC RFC3339 时间，可含小数秒；不可用时为 `null` |
+| `etag` / `content_type` / `storage_class` | 字符串；服务端未提供或不适用时为 `null` |
+
+`stat --output=json` 另外包含 `metadata`，类型为 `object<string, array<string>>`，空元数据为 `{}`。其中具体响应头由 S3 实现决定。`context list --output=json` 的每项只包含 `name`、`endpoint`、`use_ssl` 和 `current`，不会输出 AccessKey、SecretKey 或 `auth`；`current` 表示配置文件中的默认 context。
+
+空 JSONL 列表输出零行，空 context JSON 输出 `[]`。机器数据只写 stdout，错误和警告仍写 stderr；`--quiet` 不改变数据或退出码。签名 URL 是有意输出的数据，其签名参数不会被脱敏。
+
 #### 列出对象
 
 ```bash
@@ -321,15 +346,23 @@ s3m list bucket/photos/                   # 列出指定前缀下的对象
 s3m list bucket/ -r                       # 递归列出所有对象
 s3m list bucket/photos/ -r                # 递归列出指定前缀下所有对象
 s3m list bucket/photos/ -r --name-only    # 只输出完整对象路径
+s3m list bucket/photos/ --output=name     # 与 --name-only 等价
+s3m list bucket/ -r --include 'photos/*.jpg' --exclude 'photos/tmp/*'
+s3m list bucket/ -r --sort modified --reverse --limit 10
 ```
 
-使用 `--name-only` 时，每行只输出一个 `<bucket>/<object-key>` 路径，不显示大小、修改时间或 ETag。
+使用 `--name-only` 或 `--output=name` 时，每行只输出一个 `<bucket>/<object-key>` 路径，不显示大小、修改时间或 ETag。
+
+`--include` / `--exclude` 可重复指定，使用 Go `path.Match` 语法匹配**不含 bucket 的完整对象 key**；`*` 不跨越 `/`，不支持 `**` 的特殊递归语义。多个 include 为 OR 关系，exclude 优先。例如，`*.jpg` 只匹配根级 key，递归匹配 `photos/` 下一层 JPG 可使用 `photos/*.jpg`。
+
+`--sort name|size|modified` 分别按完整 key、字节大小和修改时间排序，相同大小或时间以 key 决定次序。未指定 sort 时保持服务端顺序；`--reverse` 反转排序结果，未指定 sort 时反转服务端顺序。`--limit N` 限制最终记录数，`0` 表示不限制，负数返回退出码 `2`。统一处理顺序为：**过滤 → 排序 → reverse → limit → 输出**，因此所有输出格式使用相同的结果集合和顺序。
 
 #### 查询对象元数据
 
 ```bash
 s3m stat bucket/object              # 获取对象详细信息
 s3m stat my-bucket/photos/2024/image.jpg
+s3m stat bucket/object --output json # 输出结构化 JSON 元数据
 ```
 
 #### 下载对象
@@ -367,6 +400,7 @@ s3m put ./docs/ bucket/docs/ -r -c 5           # 5个并发上传
 s3m sign bucket/object              # 生成签名链接（默认 7 天有效）
 s3m sign bucket/object -e 24h       # 指定 24 小时有效
 s3m sign bucket/object -e 1h        # 指定 1 小时有效
+s3m sign bucket/object --url-only   # 只输出可直接使用的签名 URL
 ```
 
 #### 复制对象
@@ -445,6 +479,7 @@ s3m delete bucket/photos/ -r -c 5 --force   # 5个并发删除（无需确认）
 ```bash
 s3m context                              # 列出所有 context
 s3m context list                         # 同上
+s3m context list --output json           # 输出不含凭据的 JSON 数组
 s3m context current                      # 显示当前 context
 s3m context current <name>               # 设置默认 context
 s3m context set <name>                   # 交互式创建/更新 context
@@ -466,8 +501,12 @@ s3m/
 ├── crypto/
 │   └── crypto.go          # 加解密（EncryptCredentials/DecryptCredentials）
 ├── commands/
-│   ├── root.go            # Cobra 命令定义
-│   └── context.go         # context 子命令
+│   ├── root.go            # 根命令与传输等子命令
+│   ├── list.go            # 列表命令与输出/过滤/排序选项
+│   ├── context.go         # context 子命令
+│   ├── format.go          # 输出格式校验
+│   ├── render.go          # 文本、JSON、JSONL 与纯 URL 渲染
+│   └── output.go          # stdout/stderr、quiet 与进度输出边界
 ├── operations/
 │   ├── types.go           # 数据结构定义
 │   ├── list.go            # 列出对象

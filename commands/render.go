@@ -1,13 +1,124 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"time"
 
 	"s3m/operations"
 )
 
-func writeStatOutput(out *Output, info *operations.ObjectInfo) error {
+// objectOutputRecord 是 list/stat 共用的稳定机器输出协议，不直接暴露内部领域结构。
+// 不可用的元数据使用 null；对象的 size 始终为整数字节。
+type objectOutputRecord struct {
+	Bucket       string  `json:"bucket"`
+	Key          string  `json:"key"`
+	Type         string  `json:"type"`
+	Size         *int64  `json:"size"`
+	LastModified *string `json:"last_modified"`
+	ETag         *string `json:"etag"`
+	ContentType  *string `json:"content_type"`
+	StorageClass *string `json:"storage_class"`
+}
+
+type statOutputRecord struct {
+	objectOutputRecord
+	Metadata map[string][]string `json:"metadata"`
+}
+
+type contextOutputRecord struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
+	UseSSL   bool   `json:"use_ssl"`
+	Current  bool   `json:"current"`
+}
+
+func newObjectOutputRecord(bucket string, info operations.ObjectInfo) objectOutputRecord {
+	record := objectOutputRecord{
+		Bucket: bucket,
+		Key:    info.Key,
+		Type:   "object",
+	}
+	if info.IsDir {
+		record.Type = "prefix"
+		return record
+	}
+
+	size := info.Size
+	record.Size = &size
+	record.ETag = optionalString(info.ETag)
+	record.ContentType = optionalString(info.ContentType)
+	record.StorageClass = optionalString(info.StorageClass)
+	if !info.LastModified.IsZero() {
+		modified := info.LastModified.UTC().Format(time.RFC3339Nano)
+		record.LastModified = &modified
+	}
+	return record
+}
+
+func optionalString(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func encodeJSON(w io.Writer, value any) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	return encoder.Encode(value)
+}
+
+func writeListOutput(out *Output, bucket string, objects []operations.ObjectInfo, format string) error {
+	if format == outputFormatText || format == outputFormatName {
+		return operations.WriteListOutput(out.DataWriter(), bucket, objects, format == outputFormatName)
+	}
+	if format != outputFormatJSONL {
+		return fmt.Errorf("未知列表输出格式 %q", format)
+	}
+	for _, object := range objects {
+		if err := encodeJSON(out.DataWriter(), newObjectOutputRecord(bucket, object)); err != nil {
+			return fmt.Errorf("写入对象列表失败: %w", err)
+		}
+	}
+	return nil
+}
+
+func writeContextListJSON(out *Output, infos []ContextInfo) error {
+	records := make([]contextOutputRecord, 0, len(infos))
+	for _, info := range infos {
+		records = append(records, contextOutputRecord{
+			Name:     info.Name,
+			Endpoint: info.Endpoint,
+			UseSSL:   info.UseSSL,
+			Current:  info.IsCurrent,
+		})
+	}
+	if err := encodeJSON(out.DataWriter(), records); err != nil {
+		return fmt.Errorf("写入 context 列表失败: %w", err)
+	}
+	return nil
+}
+
+func writeStatOutput(out *Output, bucket string, info *operations.ObjectInfo, format string) error {
+	if format == outputFormatJSON {
+		metadata := make(map[string][]string, len(info.Metadata))
+		for key, values := range info.Metadata {
+			metadata[key] = append([]string{}, values...)
+		}
+		record := statOutputRecord{
+			objectOutputRecord: newObjectOutputRecord(bucket, *info),
+			Metadata:           metadata,
+		}
+		if err := encodeJSON(out.DataWriter(), record); err != nil {
+			return fmt.Errorf("写入对象元数据失败: %w", err)
+		}
+		return nil
+	}
+	if format != outputFormatText {
+		return fmt.Errorf("未知对象元数据输出格式 %q", format)
+	}
 	fields := []struct {
 		format string
 		args   []any
@@ -26,7 +137,13 @@ func writeStatOutput(out *Output, info *operations.ObjectInfo) error {
 	return nil
 }
 
-func writeSignOutput(out *Output, result *operations.SignResult, expire time.Duration) error {
+func writeSignOutput(out *Output, result *operations.SignResult, expire time.Duration, urlOnly bool) error {
+	if urlOnly {
+		if err := out.Dataf("%s\n", result.URL); err != nil {
+			return fmt.Errorf("写入签名 URL 失败: %w", err)
+		}
+		return nil
+	}
 	if err := out.Dataf("对象: %s/%s\n", result.Bucket, result.Key); err != nil {
 		return fmt.Errorf("写入签名结果失败: %w", err)
 	}

@@ -22,6 +22,16 @@ type ListResult struct {
 	Prefixes []string // 子目录前缀
 }
 
+// ListOptions 控制 CLI 列表的结果过滤、排序和数量限制。
+// 这些选项只作用于列表结果，不影响复制、下载、删除和 TUI 使用的流式列举。
+type ListOptions struct {
+	Include []string
+	Exclude []string
+	Sort    string
+	Reverse bool
+	Limit   int
+}
+
 // UploadResult 上传结果
 type UploadResult struct {
 	Bucket    string

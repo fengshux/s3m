@@ -224,47 +224,10 @@ Context 管理:
 	return rootCmd
 }
 
-// NewListCmd 创建 list 子命令
-func NewListCmd() *cobra.Command {
-	var recursive bool
-	var nameOnly bool
-	cmd := &cobra.Command{
-		Use:     "list bucket/prefix",
-		Aliases: []string{"ls"},
-		Short:   "列出存储桶中的对象",
-		Long: `列出指定存储桶中的所有对象，可选择按前缀过滤和递归列出
-
-参数:
-  bucket/prefix  存储桶名称和可选的对象前缀（bucket/ 或 bucket/path/）
-
-示例:
-  s3m list my-bucket/                         # 列出根级对象
-  s3m list my-bucket/photos/                  # 列出 photos/ 前缀下的对象
-  s3m list my-bucket/ -r                      # 递归列出所有对象
-  s3m list my-bucket/photos/ -r               # 递归列出 photos/ 下所有对象
-  s3m list my-bucket/photos/ -r --name-only   # 只输出完整对象路径`,
-		Args: usageArgs(cobra.ExactArgs(1)),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			bucket, prefix, err := parseBucketPath(args[0])
-			if err != nil {
-				return err
-			}
-			metadata := currentMetadata(bucket, prefix, "")
-			result, err := operations.NewLister(client).ListObjects(cmd.Context(), bucket, prefix, recursive)
-			if err == nil {
-				err = operations.WriteListOutput(outputFor(cmd).DataWriter(), bucket, result.Objects, nameOnly)
-			}
-			return operationError(cmd, "列出对象", metadata, err)
-		},
-	}
-	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归列出对象")
-	cmd.Flags().BoolVar(&nameOnly, "name-only", false, "只输出对象路径")
-	return cmd
-}
-
 // NewStatCmd 创建 stat 子命令
 func NewStatCmd() *cobra.Command {
-	return &cobra.Command{
+	var output string
+	cmd := &cobra.Command{
 		Use:   "stat bucket/object",
 		Short: "查询对象元数据",
 		Long: `获取指定对象的详细信息，包括大小、ETag、最后修改时间、Content-Type 等
@@ -275,8 +238,9 @@ func NewStatCmd() *cobra.Command {
 示例:
   s3m stat my-bucket/file.txt
   s3m stat my-bucket/photos/2024/image.jpg
+  s3m stat my-bucket/file.txt --output json
 
-输出格式:
+默认文本输出格式:
   对象名: <key>
   大小: <MB> (<字节>)
   ETag: <etag>
@@ -284,6 +248,9 @@ func NewStatCmd() *cobra.Command {
   Content-Type: <type>`,
 		Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateOutputFormat("stat", output, outputFormatText, outputFormatJSON); err != nil {
+				return err
+			}
 			bucket, objectName, err := parseBucketPath(args[0])
 			if err != nil {
 				return err
@@ -295,13 +262,15 @@ func NewStatCmd() *cobra.Command {
 			info, err := operations.NewStater(client).GetObjectInfo(cmd.Context(), bucket, objectName)
 			if err == nil {
 				out := outputFor(cmd)
-				if err = writeStatOutput(out, info); err == nil {
+				if err = writeStatOutput(out, bucket, info, output); err == nil && output == outputFormatText {
 					out.Statusf("对象状态查询成功:\n")
 				}
 			}
 			return operationError(cmd, "查询对象状态", metadata, err)
 		},
 	}
+	cmd.Flags().StringVar(&output, "output", outputFormatText, "输出格式: text 或 json")
+	return cmd
 }
 
 // NewGetCmd 创建 get 子命令
@@ -477,6 +446,7 @@ func NewPutCmd() *cobra.Command {
 // NewSignCmd 创建 sign 子命令
 func NewSignCmd() *cobra.Command {
 	var expire time.Duration
+	var urlOnly bool
 	cmd := &cobra.Command{
 		Use:   "sign bucket/object",
 		Short: "生成带签名的下载链接",
@@ -491,7 +461,8 @@ func NewSignCmd() *cobra.Command {
 示例:
   s3m sign my-bucket/file.txt
   s3m sign my-bucket/photos/2024/image.jpg -e 24h
-  s3m sign my-bucket/data.zip -e 1h`,
+  s3m sign my-bucket/data.zip -e 1h
+  s3m sign my-bucket/file.txt --url-only    # 只输出签名 URL`,
 		Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, objectName, err := parseBucketPath(args[0])
@@ -504,12 +475,13 @@ func NewSignCmd() *cobra.Command {
 			metadata := currentMetadata(bucket, objectName, "")
 			result, err := operations.NewSigner(client).PresignURL(cmd.Context(), bucket, objectName, expire)
 			if err == nil {
-				err = writeSignOutput(outputFor(cmd), result, expire)
+				err = writeSignOutput(outputFor(cmd), result, expire, urlOnly)
 			}
 			return operationError(cmd, "生成签名 URL", metadata, err)
 		},
 	}
 	cmd.Flags().DurationVarP(&expire, "expire", "e", 7*24*time.Hour, "链接有效期（如: 1h, 24h, 168h）")
+	cmd.Flags().BoolVar(&urlOnly, "url-only", false, "只输出可直接使用的签名 URL")
 	return cmd
 }
 

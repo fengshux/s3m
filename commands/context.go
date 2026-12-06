@@ -48,6 +48,7 @@ var SetExternalConfigPath func(path string)
 
 // NewContextCmd 创建 context 子命令
 func NewContextCmd() *cobra.Command {
+	var output string
 	cmd := &cobra.Command{
 		Use:   "context",
 		Short: "context 管理（仿 kubectl config context）",
@@ -71,9 +72,10 @@ accesskey/secretkey 加密存储（机器绑定）。
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return listContexts(cmd)
+			return listContexts(cmd, output)
 		},
 	}
+	cmd.Flags().StringVar(&output, "output", outputFormatText, "列表输出格式: text 或 json")
 	cmd.AddCommand(
 		newContextListCmd(), newContextCurrentCmd(), newContextUseCmd(),
 		newContextSetDefaultCmd(), newContextShowCmd(), newContextSetCmd(),
@@ -83,18 +85,24 @@ accesskey/secretkey 加密存储（机器绑定）。
 }
 
 func newContextListCmd() *cobra.Command {
-	return &cobra.Command{
+	var output string
+	cmd := &cobra.Command{
 		Use:     "list",
 		Short:   "列出所有 context",
 		Aliases: []string{"ls"},
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return listContexts(cmd)
+			return listContexts(cmd, output)
 		},
 	}
+	cmd.Flags().StringVar(&output, "output", outputFormatText, "输出格式: text 或 json")
+	return cmd
 }
 
-func listContexts(cmd *cobra.Command) error {
+func listContexts(cmd *cobra.Command, output string) error {
+	if err := validateOutputFormat("context list", output, outputFormatText, outputFormatJSON); err != nil {
+		return err
+	}
 	infos, err := CtxOps.ListFn()
 	if err != nil {
 		return NewConfigError(err)
@@ -103,11 +111,14 @@ func listContexts(cmd *cobra.Command) error {
 	if CtxOps.ReadOnlyFn != nil && CtxOps.ReadOnlyFn() {
 		out.Statusf("(只读模式：使用 --config=%s，明文 conf 不允许写入)\n\n", CtxOps.configPath())
 	}
+	sort.Slice(infos, func(i, j int) bool { return infos[i].Name < infos[j].Name })
+	if output == outputFormatJSON {
+		return writeContextListJSON(out, infos)
+	}
 	if len(infos) == 0 {
 		out.Statusf("未找到任何 context\n")
 		return nil
 	}
-	sort.Slice(infos, func(i, j int) bool { return infos[i].Name < infos[j].Name })
 	for _, info := range infos {
 		marker := "  "
 		cur := ""

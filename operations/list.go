@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
+	"sort"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -40,10 +42,116 @@ func (l *Lister) ListObjects(ctx context.Context, bucketName, prefix string, rec
 			LastModified: object.LastModified,
 			ETag:         object.ETag,
 			ContentType:  object.ContentType,
+			StorageClass: object.StorageClass,
+			IsDir:        isCommonPrefix(object),
 		})
 	}
 
 	return result, nil
+}
+
+// isCommonPrefix 区分 MinIO 生成的 CommonPrefix 与真实存在的零字节目录标记对象。
+// CommonPrefix 只有 Key；真实对象至少会带最后修改时间或 ETag。
+func isCommonPrefix(object minio.ObjectInfo) bool {
+	return strings.HasSuffix(object.Key, "/") &&
+		object.Size == 0 &&
+		object.ETag == "" &&
+		object.ContentType == "" &&
+		object.StorageClass == "" &&
+		object.LastModified.IsZero()
+}
+
+// ValidateListOptions 校验列表选项，供命令层在发起 S3 请求前拒绝无效参数。
+func ValidateListOptions(opts ListOptions) error {
+	switch opts.Sort {
+	case "", "name", "size", "modified":
+	default:
+		return fmt.Errorf("sort 必须是 name、size 或 modified，收到 %q", opts.Sort)
+	}
+	if opts.Limit < 0 {
+		return fmt.Errorf("limit 不能小于 0")
+	}
+	for _, group := range []struct {
+		name     string
+		patterns []string
+	}{
+		{name: "include", patterns: opts.Include},
+		{name: "exclude", patterns: opts.Exclude},
+	} {
+		for _, pattern := range group.patterns {
+			if _, err := path.Match(pattern, ""); err != nil {
+				return fmt.Errorf("%s 模式 %q 无效: %w", group.name, pattern, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ApplyListOptions 按 include/exclude、sort、reverse、limit 的顺序变换列表结果。
+// glob 使用 path.Match 匹配不含 bucket 的完整对象 key，* 不跨越 /。
+func ApplyListOptions(objects []ObjectInfo, opts ListOptions) ([]ObjectInfo, error) {
+	if err := ValidateListOptions(opts); err != nil {
+		return nil, err
+	}
+
+	filtered := make([]ObjectInfo, 0, len(objects))
+	for _, object := range objects {
+		if len(opts.Include) > 0 && !matchesAnyPattern(object.Key, opts.Include) {
+			continue
+		}
+		if matchesAnyPattern(object.Key, opts.Exclude) {
+			continue
+		}
+		filtered = append(filtered, object)
+	}
+
+	if opts.Sort != "" {
+		sort.Slice(filtered, func(i, j int) bool {
+			return compareObjects(filtered[i], filtered[j], opts.Sort) < 0
+		})
+	}
+	if opts.Reverse {
+		for i, j := 0, len(filtered)-1; i < j; i, j = i+1, j-1 {
+			filtered[i], filtered[j] = filtered[j], filtered[i]
+		}
+	}
+	if opts.Limit > 0 && len(filtered) > opts.Limit {
+		filtered = filtered[:opts.Limit]
+	}
+	return filtered, nil
+}
+
+func matchesAnyPattern(key string, patterns []string) bool {
+	for _, pattern := range patterns {
+		matched, _ := path.Match(pattern, key) // ValidateListOptions 已排除非法模式。
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func compareObjects(a, b ObjectInfo, sortBy string) int {
+	switch sortBy {
+	case "name":
+		return strings.Compare(a.Key, b.Key)
+	case "size":
+		if a.Size < b.Size {
+			return -1
+		}
+		if a.Size > b.Size {
+			return 1
+		}
+	case "modified":
+		if a.LastModified.Before(b.LastModified) {
+			return -1
+		}
+		if a.LastModified.After(b.LastModified) {
+			return 1
+		}
+	}
+	// size/modified 相同时以 key 保证确定性顺序。
+	return strings.Compare(a.Key, b.Key)
 }
 
 // ListBuckets 列出所有存储桶
@@ -107,6 +215,7 @@ func (l *Lister) ListObjectsStream(ctx context.Context, bucketName, prefix strin
 					LastModified: object.LastModified,
 					ETag:         object.ETag,
 					ContentType:  object.ContentType,
+					StorageClass: object.StorageClass,
 					IsDir:        strings.HasSuffix(object.Key, "/") && object.Size == 0,
 				}}
 				select {

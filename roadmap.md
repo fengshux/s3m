@@ -100,20 +100,20 @@
 
 ### 6.3 建立机器可读输出体系
 
-- [ ] 保留 `list --name-only`，作为纯路径输出的便捷入口。
-- [ ] 增加 `list --output jsonl`，每行输出一个独立对象记录。
-- [ ] 增加 `stat --output json`，返回结构化元数据。
-- [ ] 增加 `context list --output json`。
-- [ ] 增加 `sign --url-only`，只输出可直接使用的签名 URL。
-- [ ] 明确 JSON 字段规范：大小使用整数字节，时间使用 RFC3339，字段名稳定。
-- [ ] 将 `--name-only` 与 `--output=name` 的关系纳入统一输出设计。
+- [x] 保留 `list --name-only`，作为纯路径输出的便捷入口。
+- [x] 增加 `list --output jsonl`，每行输出一个独立对象记录。
+- [x] 增加 `stat --output json`，返回结构化元数据。
+- [x] 增加 `context list --output json`。
+- [x] 增加 `sign --url-only`，只输出可直接使用的签名 URL。
+- [x] 明确 JSON 字段规范：大小使用整数字节，时间使用 RFC3339，字段名稳定。
+- [x] 将 `--name-only` 与 `--output=name` 的关系纳入统一输出设计。
 
 列表能力同步规划：
 
-- [ ] `--include` / `--exclude`。
-- [ ] `--sort name|size|modified`。
-- [ ] `--reverse`。
-- [ ] `--limit`。
+- [x] `--include` / `--exclude`。
+- [x] `--sort name|size|modified`。
+- [x] `--reverse`。
+- [x] `--limit`。
 
 示例：
 

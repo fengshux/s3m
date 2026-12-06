@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -148,6 +149,100 @@ func TestCLIProcessRedirectedDataStreams(t *testing.T) {
 		}
 		if !bytes.Equal(stdout.Bytes(), content) || stderr.Len() != 0 {
 			t.Fatalf("cat 重定向输出受污染: stdout=%q stderr=%q", stdout.Bytes(), stderr.String())
+		}
+	})
+}
+
+func TestCLIProcessMachineReadableOutputs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bucket/" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>prefix/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>prefix/a.txt</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified><ETag>"a"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("Last-Modified", "Fri, 02 Jan 2026 03:04:05 GMT")
+		w.Header().Set("ETag", `"etag"`)
+		w.Header().Set("X-Amz-Meta-Owner", "alice")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := writeCLIConfig(t, u.Host)
+
+	run := func(t *testing.T, args ...string) (string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		cmd := helperCommand(t, args...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if got := processExitCode(t, cmd, &stdout, &stderr); got != 0 {
+			t.Fatalf("退出码 = %d\nstdout=%s\nstderr=%s", got, stdout.String(), stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("quiet 机器输出包含提示: %q", stderr.String())
+		}
+		return stdout.String(), stderr.String()
+	}
+
+	t.Run("jsonl stdout is independently parseable", func(t *testing.T) {
+		stdout, _ := run(t, "--quiet", "--config", config, "list", "bucket/prefix/", "--output=jsonl")
+		lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("JSONL 行数 = %d，输出 = %q", len(lines), stdout)
+		}
+		var record struct {
+			Bucket string `json:"bucket"`
+			Key    string `json:"key"`
+			Size   int64  `json:"size"`
+		}
+		if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Bucket != "bucket" || record.Key != "prefix/a.txt" || record.Size != 1 {
+			t.Errorf("JSONL 记录错误: %#v", record)
+		}
+	})
+
+	t.Run("stat json stdout is clean", func(t *testing.T) {
+		stdout, _ := run(t, "--quiet", "--config", config, "stat", "bucket/object", "--output=json")
+		var record map[string]any
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("stat stdout 不是独立 JSON: %v\n%s", err, stdout)
+		}
+		if record["bucket"] != "bucket" || record["key"] != "object" {
+			t.Errorf("stat JSON 记录错误: %#v", record)
+		}
+	})
+
+	t.Run("context json never contains credentials", func(t *testing.T) {
+		stdout, _ := run(t, "--quiet", "--config", config, "context", "list", "--output=json")
+		var records []map[string]any
+		if err := json.Unmarshal([]byte(stdout), &records); err != nil {
+			t.Fatalf("context stdout 不是独立 JSON: %v\n%s", err, stdout)
+		}
+		if len(records) != 1 || records[0]["name"] != "test" || records[0]["current"] != true {
+			t.Errorf("context JSON 记录错误: %#v", records)
+		}
+		for _, secret := range []string{"test-access-key", "test-secret-key", "access_key", "secret_key", "auth"} {
+			if strings.Contains(strings.ToLower(stdout), strings.ToLower(secret)) {
+				t.Errorf("context JSON 泄露敏感内容 %q: %s", secret, stdout)
+			}
+		}
+	})
+
+	t.Run("url only preserves signature", func(t *testing.T) {
+		stdout, _ := run(t, "--quiet", "--config", config, "sign", "bucket/object", "--url-only")
+		parsed, err := url.Parse(strings.TrimSuffix(stdout, "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Query().Get("X-Amz-Signature") == "" || strings.Contains(stdout, "[REDACTED]") {
+			t.Errorf("纯 URL 签名参数缺失或被脱敏: %q", stdout)
 		}
 	})
 }
