@@ -3,9 +3,14 @@ package main
 import (
 	"os"
 
+	"s3m/internal/redact"
+
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
+
+// Client 与 Core 共用一个 Writer，避免并发 debug 日志交错破坏行边界。
+var debugTraceWriter = redact.NewWriter(os.Stderr)
 
 // NewClient 创建 MinIO 客户端
 func NewClient(cfg *Config, debug bool) (*minio.Client, error) {
@@ -17,7 +22,7 @@ func NewClient(cfg *Config, debug bool) (*minio.Client, error) {
 		return nil, err
 	}
 	if debug {
-		client.TraceOn(os.Stderr) // 输出 HTTP 请求详情到标准错误
+		client.TraceOn(debugTraceWriter) // 脱敏后的 HTTP 请求详情写入标准错误
 	}
 	return client, nil
 }
@@ -32,7 +37,7 @@ func NewCoreClient(cfg *Config, debug bool) (*minio.Core, error) {
 		return nil, err
 	}
 	if debug {
-		core.TraceOn(os.Stderr)
+		core.TraceOn(debugTraceWriter)
 	}
 	return core, nil
 }

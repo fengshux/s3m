@@ -134,7 +134,7 @@ func (m *Model) handleBucketsLoaded(msg bucketsLoadedMsg) (tea.Model, tea.Cmd) {
 			title: "连接失败",
 			body: []string{
 				"无法连接 S3 端点或加载桶列表失败：",
-				shorten(msg.err.Error(), 60),
+				shorten(errorText(msg.err), 60),
 				"",
 				"请检查配置：",
 				"  s3m context list            查看已有 context",
@@ -217,12 +217,12 @@ func (m *Model) handleOperationComplete(msg operationCompleteMsg) (tea.Model, te
 
 	result := "success"
 	if msg.err != nil {
-		result = msg.err.Error()
+		result = errorText(msg.err)
 	}
 	m.AddHistory(opLabel(msg.op), msg.object, result)
 
 	if msg.err != nil {
-		m.setStatus(statusErr, "✗ %s %s: %s", opLabel(msg.op), shorten(msg.object, 40), shorten(msg.err.Error(), 48))
+		m.setStatus(statusErr, "✗ %s %s: %s", opLabel(msg.op), shorten(msg.object, 40), shorten(result, 48))
 	} else {
 		text := "✓ " + opLabel(msg.op) + " " + shorten(msg.object, 48)
 		if msg.details != "" {
@@ -240,8 +240,9 @@ func (m *Model) handleOperationComplete(msg operationCompleteMsg) (tea.Model, te
 // handleContextSwitched context 切换完成
 func (m *Model) handleContextSwitched(msg contextSwitchedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
-		m.AddHistory("use", msg.name, "error: "+msg.err.Error())
-		m.setStatus(statusErr, "✗ 切换 context 失败: %s", shorten(msg.err.Error(), 56))
+		errText := errorText(msg.err)
+		m.AddHistory("use", msg.name, "error: "+errText)
+		m.setStatus(statusErr, "✗ 切换 context 失败: %s", shorten(errText, 56))
 		return m, nil
 	}
 	m.applyClient(msg.newClient, msg.newCore, msg.name)

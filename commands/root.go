@@ -215,7 +215,7 @@ Context 管理:
 
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "配置文件路径（默认: ./s3m.conf, ~/.config/s3m/s3m.conf, /etc/s3m/s3m.conf）")
 	rootCmd.PersistentFlags().StringVar(&contextName, "context", "", "指定 context 名称（默认: current-context）")
-	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "启用 HTTP 请求调试输出")
+	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "启用经凭据脱敏的 HTTP 调试输出（stderr）")
 	rootCmd.PersistentFlags().BoolVarP(&quiet, "quiet", "q", false, "隐藏成功提示、警告和进度（不影响数据、错误和交互确认）")
 	rootCmd.AddCommand(
 		NewContextCmd(), NewPutCmd(), NewListCmd(), NewStatCmd(), NewGetCmd(),

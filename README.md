@@ -7,8 +7,8 @@ S3M（S3 Mini Client）是 S3 对象存储协议的命令行客户端，支持�
 - **命令行模式**: 单次执行操作，适合脚本和自动化
 - **TUI 交互模式**: 基于 Bubble Tea 的终端用户界面，支持分屏布局、进度显示、历史记录
 - **多 context 管理**: 支持多个 S3 服务端 context，可在运行时切换
-- **加密存储**: 敏感信息（accesskey/secretkey 合并）加密存储，更安全
-- **机器绑定**: 加密密钥基于本机 MAC/主机名/用户名派生，配置文件无法在其他机器解密
+- **加密存储**: 敏感信息（accesskey/secretkey 合并）使用 AES-256-GCM 加密存储
+- **本机信息绑定**: 加密密钥基于本机 MAC/主机名/用户名派生，降低配置被直接复制的风险，但不等同于操作系统密钥链
 
 ## 安装
 
@@ -31,6 +31,7 @@ S3M 使用 context 管理多个 S3 服务端。每个 context 保存一个服务
 # 创建第一个 context（命令式）
 s3m context set prod
 # 按提示输入 Endpoint / AccessKey / SecretKey / UseSSL
+# 终端交互时 SecretKey 不回显；非 TTY 仍可按相同顺序从 stdin 逐行输入
 
 # 创建第二个 context
 s3m context set dev
@@ -59,7 +60,7 @@ s3m --context prod
 | `s3m context current <name>` | 设置默认 context（落盘） |
 | `s3m context use <name>` | 设置默认 context（CLI 模式下等同于 `current`） |
 | `s3m context set-default <name>` | 设置默认 context（落盘） |
-| `s3m context show [name]` | 解密显示 context 详情 |
+| `s3m context show [name] [--reveal]` | 显示 context 详情，默认脱敏；显式 `--reveal` 才显示完整凭据 |
 | `s3m context set <name>` | 交互式创建/更新 context |
 | `s3m context rename <old> <new>` | 重命名 context |
 | `s3m context delete <name> [-f]` | 删除 context（`rm` 为别名，删除当前时自动清空 current-context） |
@@ -152,6 +153,39 @@ s3m context import /tmp/my-plain.conf
 导入时如果源文件使用明文 `ctx.<name>.accesskey` / `ctx.<name>.secretkey`，会自动加密为 `ctx.<name>.auth=enc:aes:...` 写入默认配置，**不保留明文**。
 
 适用场景：把团队共享的明文 conf、CI 临时 conf、minio server 导出的 conf 等批量导入到本地默认配置。
+
+### 凭据显示与调试安全
+
+- `context set` 在 TTY 中使用无回显输入读取 SecretKey；管道和重定向输入仍按 Endpoint、AccessKey、SecretKey、UseSSL 的顺序逐行读取。
+- `context show` 默认只显示 AccessKey 的前 4 位和后 4 位，短 AccessKey 完全隐藏，SecretKey 固定显示为 `[hidden]`。
+- 只有显式 `s3m context show <name> --reveal` 才显示完整 AK/SK，并向 stderr 输出风险提示；该警告遵循 `--quiet`。完整凭据是用户请求的数据，因此仍写 stdout。
+- `--debug` 的 HTTP trace、CLI 最终错误、批量失败清单以及 TUI 错误状态/弹窗/历史会隐藏已注册凭据、认证头、签名参数、Cookie 和 URL userinfo。
+- 正常对象内容、JSON/JSONL 和用户主动生成的签名 URL 不经过脱敏。签名 URL 在有效期内等同于下载授权，应按敏感信息处理。
+- debug 日志即使完成凭据脱敏，仍可能包含 endpoint、bucket、对象名和错误响应内容，不应默认公开分享。
+
+示例：
+
+```bash
+s3m context show prod
+#   AccessKey: AKIA...WXYZ
+#   SecretKey: [hidden]
+
+s3m context show prod --reveal
+# stderr: 警告: --reveal 将以明文显示完整凭据 ...
+# stdout: 完整 AccessKey 和 SecretKey
+```
+
+### 机器绑定加密的安全边界
+
+默认配置使用 AES-256-GCM 加密合并后的 AK/SK，并生成随机 nonce。加密密钥目前由 MAC 地址、hostname、`USER`/`USERNAME` 组合后经 SHA-256 派生，**这些机器属性不是操作系统保管的随机秘密**。
+
+因此：
+
+- 该机制不是 macOS Keychain、Windows Credential Manager、libsecret 或硬件密钥库，也不提供这些系统的访问控制。
+- 它不能防御已控制同一用户账户、root、恶意进程，或同时掌握配置文件和相关机器属性的攻击者。
+- 它能降低凭据被直接查看、配置被意外复制和密文被篡改的风险，但不能替代操作系统密钥链、严格的文件权限和终端使用习惯。
+- MAC、hostname、用户名或相应环境变量变化，以及容器/虚拟机迁移，都可能导致既有配置无法解密；发生变化后需要重新配置凭据。
+- 通过 `--config` 提供的外部明文凭据仍然是明文。“只读”只表示 S3M 不写该配置文件，不表示内容已加密，也不表示 S3 数据只读。
 
 ### Context 解析优先级
 
@@ -483,7 +517,8 @@ s3m context list --output json           # 输出不含凭据的 JSON 数组
 s3m context current                      # 显示当前 context
 s3m context current <name>               # 设置默认 context
 s3m context set <name>                   # 交互式创建/更新 context
-s3m context show [name]                  # 解密显示 context 详情
+s3m context show [name]                  # 显示 context 详情（默认脱敏）
+s3m context show [name] --reveal         # 显式显示完整凭据（有泄露风险）
 s3m context rename <old> <new>           # 重命名 context
 s3m context delete <name> [-f]           # 删除 context（rm 为别名）
 ```
@@ -500,6 +535,7 @@ s3m/
 ├── client.go              # S3M 客户端创建
 ├── crypto/
 │   └── crypto.go          # 加解密（EncryptCredentials/DecryptCredentials）
+├── internal/redact/       # 错误与 debug 日志的共享凭据脱敏
 ├── commands/
 │   ├── root.go            # 根命令与传输等子命令
 │   ├── list.go            # 列表命令与输出/过滤/排序选项
@@ -529,7 +565,7 @@ s3m/
 - [Cobra](https://github.com/spf13/cobra) - 命令行解析
 - [minio-go](https://github.com/minio/minio-go) - MinIO/S3 SDK
 - [Bubble Tea](https://github.com/charmbracelet/bubbletea) - TUI 框架
-- [golang.org/x/crypto](https://golang.org/x/crypto) - PBKDF2 密钥派生
+- [charmbracelet/x/term](https://github.com/charmbracelet/x/term) - TTY 检测与 SecretKey 无回显输入
 
 ## 许可证
 

@@ -33,7 +33,7 @@ func (m Model) renderPreviewBody(rows int) []string {
 
 	switch {
 	case p.err != nil:
-		out = append(out, truncateWidth("  加载失败: "+p.err.Error(), m.width))
+		out = append(out, truncateWidth("  加载失败: "+errorText(p.err), m.width))
 	case len(p.lines) == 0 && m.loading:
 		out = append(out, "  "+spinnerStyle.Render(m.spinner.View())+" 加载中…")
 	default:

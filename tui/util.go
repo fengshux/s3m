@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"s3m/internal/redact"
+
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
@@ -17,6 +19,18 @@ var nowFn = time.Now
 // sprintf 便捷格式化
 func sprintf(format string, args ...interface{}) string {
 	return fmt.Sprintf(format, args...)
+}
+
+// safeDiagnostic 只用于错误、状态和历史等诊断文本，不用于正常数据或签名 URL。
+func safeDiagnostic(text string) string {
+	return redact.Text(text)
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return safeDiagnostic(err.Error())
 }
 
 // itoa 便捷整型转字符串

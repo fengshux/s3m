@@ -104,16 +104,6 @@ func TestOperationErrorIncludesEndpoint(t *testing.T) {
 }
 
 func TestRedact(t *testing.T) {
-	redactMu.Lock()
-	oldValues := sensitiveValue
-	sensitiveValue = map[string]struct{}{}
-	redactMu.Unlock()
-	t.Cleanup(func() {
-		redactMu.Lock()
-		sensitiveValue = oldValues
-		redactMu.Unlock()
-	})
-
 	accessKey := "AKIDEXAMPLE-SECRET"
 	secretKey := "very-secret-key-material"
 	RegisterSensitiveValues(accessKey, secretKey)

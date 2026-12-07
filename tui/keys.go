@@ -540,7 +540,7 @@ func (m *Model) copyCurrentKey() (tea.Model, tea.Cmd) {
 	}
 	fullKey := m.currentBucket + "/" + e.key
 	if err := copyToClipboard(fullKey); err != nil {
-		m.setStatus(statusErr, "✗ 复制失败: %s", shorten(err.Error(), 56))
+		m.setStatus(statusErr, "✗ 复制失败: %s", shorten(errorText(err), 56))
 	} else {
 		m.setStatus(statusOk, "✓ 已复制: %s", shorten(fullKey, 56))
 	}

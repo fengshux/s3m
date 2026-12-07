@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
-	"sort"
 	"strings"
-	"sync"
+
+	"s3m/internal/redact"
 )
 
 // CLI 退出码。这些取值属于对外契约，修改时需要同步更新文档。
@@ -177,42 +176,13 @@ func NormalizeExecuteError(err error) error {
 	return err
 }
 
-var (
-	redactMu       sync.RWMutex
-	sensitiveValue = map[string]struct{}{}
-
-	authorizationPattern = regexp.MustCompile(`(?i)(Authorization\s*[:=]\s*)[^\r\n]+`)
-	signedQueryPattern   = regexp.MustCompile(`(?i)((?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|AWSAccessKeyId)=)[^&\s]+`)
-	userinfoPattern      = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
-)
-
-// RegisterSensitiveValues 登记当前进程使用过的凭据，供最终错误输出兜底脱敏。
+// RegisterSensitiveValues 登记当前进程使用过的凭据，供错误与 debug 输出兜底脱敏。
 func RegisterSensitiveValues(values ...string) {
-	redactMu.Lock()
-	defer redactMu.Unlock()
-	for _, value := range values {
-		if value != "" {
-			sensitiveValue[value] = struct{}{}
-		}
-	}
+	redact.Register(values...)
 }
 
 // Redact 清除错误文本中的凭据、认证头、签名参数和 URL userinfo。
+// 正常数据输出（对象内容、JSON、签名 URL）不得调用该函数。
 func Redact(message string) string {
-	redactMu.RLock()
-	values := make([]string, 0, len(sensitiveValue))
-	for value := range sensitiveValue {
-		values = append(values, value)
-	}
-	redactMu.RUnlock()
-
-	// 优先替换较长值，避免一个凭据是另一个凭据的前缀时留下片段。
-	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
-	for _, value := range values {
-		message = strings.ReplaceAll(message, value, "[REDACTED]")
-	}
-	message = authorizationPattern.ReplaceAllString(message, `${1}[REDACTED]`)
-	message = signedQueryPattern.ReplaceAllString(message, `${1}[REDACTED]`)
-	message = userinfoPattern.ReplaceAllString(message, `${1}[REDACTED]@`)
-	return message
+	return redact.Text(message)
 }

@@ -128,6 +128,9 @@ func (m *Model) applyClient(newClient *minio.Client, newCore *minio.Core, name s
 func (m *Model) setStatus(kind statusKind, format string, args ...interface{}) {
 	m.statusKind = kind
 	m.statusText = sprintf(format, args...)
+	if kind == statusErr {
+		m.statusText = safeDiagnostic(m.statusText)
+	}
 }
 
 // clearStatus 清除状态栏消息
@@ -162,7 +165,7 @@ func (m *Model) openError(title string, err error) {
 	m.activeModal = &modal{
 		kind:  ModalError,
 		title: title,
-		body:  []string{err.Error()},
+		body:  []string{errorText(err)},
 	}
 }
 

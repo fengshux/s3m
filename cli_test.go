@@ -247,6 +247,42 @@ func TestCLIProcessMachineReadableOutputs(t *testing.T) {
 	})
 }
 
+func TestCLIProcessDebugAndErrorsRedactCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied test-access-key test-secret-key</Message></Error>`)
+	}))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := writeCLIConfig(t, u.Host)
+	var stdout, stderr bytes.Buffer
+	cmd := helperCommand(t, "--debug", "--config", config, "list", "bucket/prefix/")
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if got := processExitCode(t, cmd, &stdout, &stderr); got != 1 {
+		t.Fatalf("退出码 = %d，期望 1\nstdout=%s\nstderr=%s", got, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("失败命令污染 stdout: %q", stdout.String())
+	}
+	for _, forbidden := range []string{
+		"test-access-key", "test-secret-key", "Credential=", "Signature=", "SignedHeaders=",
+	} {
+		if strings.Contains(stderr.String(), forbidden) {
+			t.Errorf("debug/错误输出仍包含敏感材料 %q:\n%s", forbidden, stderr.String())
+		}
+	}
+	for _, want := range []string{"AccessDenied", "[REDACTED]", "---------START-HTTP---------"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("debug/错误输出缺少 %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
 func TestCLIProcessSIGINTReturns130(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 子进程信号语义不同")

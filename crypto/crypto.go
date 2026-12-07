@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	KeyLength         = 32 // AES-256
-	NonceLength       = 12 // GCM nonce
-	CredentialsSep    = "\x1f"
-	EncryptedPrefix   = "enc:aes:"
+	KeyLength          = 32 // AES-256
+	NonceLength        = 12 // GCM nonce
+	CredentialsSep     = "\x1f"
+	EncryptedPrefix    = "enc:aes:"
 	EncryptedPrefixLen = 8
 )
 
@@ -114,7 +114,7 @@ func Decrypt(ciphertextBase64 string) (string, error) {
 
 	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return "", errors.New("解密失败，可能在本机以外的机器创建")
+		return "", errors.New("解密失败，可能由其他机器或用户环境创建，或本机绑定信息已变化")
 	}
 
 	return string(plaintext), nil

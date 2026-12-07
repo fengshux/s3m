@@ -126,11 +126,11 @@ s3m sign bucket/file.txt --url-only
 
 ### 6.4 改进凭据安全
 
-- [ ] `context set` 输入 SecretKey 时默认不回显。
-- [ ] `context show` 默认脱敏，AccessKey 只显示必要片段，SecretKey 默认隐藏。
-- [ ] 仅通过显式 `--reveal` 展示完整凭据，并提示潜在风险。
-- [ ] 检查 `--debug` 和错误日志，避免输出认证头、签名材料或完整 SecretKey。
-- [ ] 补充机器绑定加密的安全边界说明，不将其等同于操作系统密钥链。
+- [x] `context set` 输入 SecretKey 时默认不回显。
+- [x] `context show` 默认脱敏，AccessKey 只显示必要片段，SecretKey 默认隐藏。
+- [x] 仅通过显式 `--reveal` 展示完整凭据，并提示潜在风险。
+- [x] 检查 `--debug` 和错误日志，避免输出认证头、签名材料或完整 SecretKey。
+- [x] 补充机器绑定加密的安全边界说明，不将其等同于操作系统密钥链。
 
 ### 6.5 简化 context 语义
 

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 )
 
@@ -60,8 +61,8 @@ accesskey/secretkey 加密存储（机器绑定）。
   current [name]    显示当前 context，或设置默认
   use <name>        临时切换当前 context（仅本次进程）
   set-default <name> 设置默认 context（落盘）
-  show [name]       解密显示 context 详情（默认显示当前）
-  set <name>        交互式创建/更新 context
+  show [name]       显示 context 详情（默认脱敏，--reveal 显示完整凭据）
+  set <name>        交互式创建/更新 context（SecretKey 无回显）
   rename <old> <new> 重命名 context
   delete <name>     删除 context（rm 为别名）
   import <file>     从明文 conf 文件导入 context 到默认配置`,
@@ -189,9 +190,10 @@ func newContextSetDefaultCmd() *cobra.Command {
 }
 
 func newContextShowCmd() *cobra.Command {
-	return &cobra.Command{
+	var reveal bool
+	cmd := &cobra.Command{
 		Use:   "show [name]",
-		Short: "解密显示 context 详情",
+		Short: "显示 context 详情（默认脱敏）",
 		Args:  usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
@@ -204,7 +206,12 @@ func newContextShowCmd() *cobra.Command {
 			if err != nil {
 				return NewConfigError(err)
 			}
+			displayAK, displaySK := maskAccessKey(ak), "[hidden]"
 			out := outputFor(cmd)
+			if reveal {
+				displayAK, displaySK = ak, sk
+				out.Statusf("警告: --reveal 将以明文显示完整凭据，请避免在共享终端、日志或 CI 输出中使用\n")
+			}
 			if err := out.Dataf("Context 信息:\n  Name:      %s\n", info.Name); err != nil {
 				return fmt.Errorf("输出 context 详情失败: %w", err)
 			}
@@ -214,12 +221,23 @@ func newContextShowCmd() *cobra.Command {
 				}
 			}
 			if err := out.Dataf("  Endpoint:  %s\n  UseSSL:    %t\n  AccessKey: %s\n  SecretKey: %s\n",
-				info.Endpoint, info.UseSSL, ak, sk); err != nil {
+				info.Endpoint, info.UseSSL, displayAK, displaySK); err != nil {
 				return fmt.Errorf("输出 context 详情失败: %w", err)
 			}
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&reveal, "reveal", false, "显示完整 AccessKey 和 SecretKey（有泄露风险）")
+	return cmd
+}
+
+func maskAccessKey(accessKey string) string {
+	const visible = 4
+	runes := []rune(accessKey)
+	if len(runes) <= visible*2 {
+		return "[hidden]"
+	}
+	return string(runes[:visible]) + "..." + string(runes[len(runes)-visible:])
 }
 
 func newContextSetCmd() *cobra.Command {
@@ -247,13 +265,14 @@ func setContext(cmd *cobra.Command, name string) error {
 	if err != nil {
 		return err
 	}
-	secretkey, err := readInput(out, "SecretKey: ")
+	secretkey, err := readSecretInput(out, "SecretKey: ")
 	if err != nil {
 		return err
 	}
 	if accesskey == "" || secretkey == "" {
 		return NewUsageError(fmt.Errorf("AccessKey 和 SecretKey 不能为空"))
 	}
+	RegisterSensitiveValues(accesskey, secretkey)
 	useSSLInput, err := readInput(out, "UseSSL (true/false, 默认 true): ")
 	if err != nil {
 		return err
@@ -270,7 +289,7 @@ func setContext(cmd *cobra.Command, name string) error {
 	if err := CtxOps.UpsertFn(name, endpoint, useSSL, accesskey, secretkey); err != nil {
 		return NewConfigError(err)
 	}
-	out.Statusf("Context %q 已保存到 %s（加密存储，绑定当前机器）\n", name, CtxOps.configPath())
+	out.Statusf("Context %q 已保存到 %s（使用本机信息派生密钥加密存储）\n", name, CtxOps.configPath())
 	return nil
 }
 
@@ -354,8 +373,14 @@ func newContextImportCmd() *cobra.Command {
 	}
 }
 
-// 共享的 stdin reader，避免 bufio 缓冲丢失
+// 共享的 stdin reader，避免 bufio 缓冲丢失。
 var stdinReader = bufio.NewReader(os.Stdin)
+
+// 终端判断和密码读取保留为可替换函数，便于覆盖 TTY 与非交互测试。
+var (
+	stdinIsTerminal = func() bool { return term.IsTerminal(os.Stdin.Fd()) }
+	readPassword    = func() ([]byte, error) { return term.ReadPassword(os.Stdin.Fd()) }
+)
 
 func readInput(out *Output, prompt string) (string, error) {
 	out.Promptf("%s", prompt)
@@ -364,4 +389,21 @@ func readInput(out *Output, prompt string) (string, error) {
 		return "", fmt.Errorf("读取输入失败: %w", err)
 	}
 	return strings.TrimSpace(input), nil
+}
+
+func readSecretInput(out *Output, prompt string) (string, error) {
+	out.Promptf("%s", prompt)
+	if !stdinIsTerminal() {
+		input, err := stdinReader.ReadString('\n')
+		if err != nil {
+			return "", fmt.Errorf("读取 SecretKey 失败: %w", err)
+		}
+		return strings.TrimSpace(input), nil
+	}
+	input, err := readPassword()
+	out.Promptf("\n")
+	if err != nil {
+		return "", fmt.Errorf("读取 SecretKey 失败: %w", err)
+	}
+	return strings.TrimSpace(string(input)), nil
 }
